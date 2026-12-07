@@ -1,0 +1,62 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import dotenv from 'dotenv';
+import { z } from 'zod';
+
+export type NodeEnvironment = 'development' | 'production' | 'test';
+
+const envSchema = z.object({
+  NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
+  PORT: z.coerce.number().int().min(1).max(65535).default(5055),
+  STORAGE_ROOT: z.string().trim().min(1).default('./storage'),
+  MAX_UPLOAD_BYTES: z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER).default(104_857_600),
+  UPLOAD_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(3_600_000).default(900_000),
+  DATABASE_URL: z.string().trim().min(1).url().refine((value) => {
+    const protocol = new URL(value).protocol;
+    return protocol === 'postgres:' || protocol === 'postgresql:';
+  }, 'must be a PostgreSQL connection URL'),
+});
+
+export interface EnvConfig {
+  readonly nodeEnv: NodeEnvironment;
+  readonly port: number;
+  readonly databaseUrl: string;
+  readonly storageRoot: string;
+  readonly maxUploadBytes: number;
+  readonly uploadTimeoutMs: number;
+}
+
+function loadRootEnv(): void {
+  const rootEnvPath = path.resolve(__dirname, '../../../.env');
+  if (!fs.existsSync(rootEnvPath)) {
+    return;
+  }
+
+  const result = dotenv.config({ path: rootEnvPath });
+  if (result.error) {
+    throw new Error('Failed to load root .env file');
+  }
+}
+
+export function parseEnvironment(raw: NodeJS.ProcessEnv): EnvConfig {
+  const parsed = envSchema.safeParse(raw);
+  if (!parsed.success) {
+    const issues = parsed.error.issues.map((issue) => {
+      const key = issue.path[0] ?? 'environment';
+      return `${String(key)} ${issue.message}`;
+    });
+    throw new Error(`Invalid backend environment configuration: ${issues.join('; ')}`);
+  }
+  return Object.freeze({
+    nodeEnv: parsed.data.NODE_ENV,
+    port: parsed.data.PORT,
+    databaseUrl: parsed.data.DATABASE_URL,
+    storageRoot: parsed.data.STORAGE_ROOT,
+    maxUploadBytes: parsed.data.MAX_UPLOAD_BYTES,
+    uploadTimeoutMs: parsed.data.UPLOAD_TIMEOUT_MS,
+  });
+}
+
+loadRootEnv();
+
+export const env = parseEnvironment(process.env);
