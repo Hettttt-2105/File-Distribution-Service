@@ -11,7 +11,10 @@ export interface UploadFileMetadata {
 
 export interface UploadLimits {
   readonly maxUploadBytes: number;
+  readonly heartbeatIntervalMs?: number;
 }
+
+const DEFAULT_UPLOAD_HEARTBEAT_INTERVAL_MS = 30_000;
 
 export interface CompletedUpload extends CompletedTransfer {
   readonly managementToken: string;
@@ -28,6 +31,14 @@ export class TransferService {
     const transferId = randomUUID();
     const fileId = randomUUID();
     const managementToken = generateOpaqueToken();
+    const heartbeatIntervalMs = this.limits.heartbeatIntervalMs ?? DEFAULT_UPLOAD_HEARTBEAT_INTERVAL_MS;
+    let lastHeartbeatAt = Date.now();
+    const onActivity = async (): Promise<void> => {
+      const now = Date.now();
+      if (now - lastHeartbeatAt < heartbeatIntervalMs) return;
+      await this.repository.touchActive(transferId);
+      lastHeartbeatAt = Date.now();
+    };
     const pending: PendingTransferInput = {
       transferId,
       fileId,
@@ -43,6 +54,7 @@ export class TransferService {
       const stored = await this.storage.writeAndVerify(stream, {
         storageKey: pending.storageKey,
         maxBytes: this.limits.maxUploadBytes,
+        onActivity,
         onWritten: (sizeBytes) => this.repository.markVerifying(transferId, fileId, sizeBytes),
       });
       return { ...(await this.repository.markCompleted({ ...pending, ...stored })), managementToken };

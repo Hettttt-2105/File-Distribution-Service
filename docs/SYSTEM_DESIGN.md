@@ -294,6 +294,9 @@ sequenceDiagram
 
 ### 5.7 Expiration & Cleanup Sequence Diagram (Scheduled Task inside Backend)
 
+> [!NOTE]
+> The diagram below describes the earlier target architecture. The current Phase 3 implementation uses the existing one-file `transfers`/`transfer_files` schema and local `tmp/` + `final/` directories; it does not use `upload_sessions`, transfer directories, or a `PURGED` status.
+
 ```mermaid
 sequenceDiagram
     autonumber
@@ -398,6 +401,21 @@ To prevent split-brain corruption between disk bytes, the C++ engine checkpoint 
 | **3** | **C++ engine crashes mid-`pwrite()`** | Because the crash occurs before `.ckpt` append and before `CHUNK_ACK`, neither `.ckpt` nor PostgreSQL marks the chunk `COMMITTED`. Partial/torn bytes at that chunk's offset are treated as uncommitted garbage and cleanly overwritten when the client retries that `chunk_index`. |
 | **4** | **Client retries chunk after losing HTTP `200` ACK** | Node.js checks PostgreSQL first: if `file_chunks` is already `COMMITTED` with matching `X-Chunk-SHA256`, it returns `200 OK { idempotent: true }` without touching disk. If PG is still `PENDING`, it forwards to `relay-engine`, whose `.ckpt` + `ChunkLockTable` deduplicates the write. |
 | **5** | **Engine or API restarts while uploads are active** | On startup (and on `/resume`), Node.js queries active `upload_sessions` and issues `STATUS_QUERY` to `relay-engine`. `relay-engine` validates `.ckpt` CRC32 records (discarding any torn tail entry) and verifies `.part` file size >= highest committed `offset + size`. Any PG chunk marked `COMMITTED` that is missing from `.ckpt` (e.g. disk rollback) is demoted back to `PENDING` so the client re-uploads it. |
+
+### 6.3 Implemented Phase 3 Recovery and Cleanup
+
+The current backend has a lightweight in-process worker that runs once at startup and then at `CLEANUP_INTERVAL_MS` (default five minutes). A local promise guard prevents overlapping runs in one process. A PostgreSQL session advisory lock prevents another backend instance from running the same sweep. The worker does not block API request handling.
+
+- Uploads first commit `UPLOADING` metadata and a UUID `storage_key`, then write to `storage/tmp/<key>.part`. The upload updates its state to `VERIFYING` after the stream completes, verifies size and SHA-256, renames the file into `storage/final/<key>`, and only then marks the transfer `READY`.
+- Transfers left in `UPLOADING` or `VERIFYING` with `updated_at` older than `INCOMPLETE_UPLOAD_TIMEOUT_MS` (default 24 hours) are atomically marked `FAILED` with their file rows. The upload stream and stored-file verification refresh `updated_at` at most every 30 seconds while bytes are making progress. The configured timeout must exceed the maximum upload request timeout. Storage deletion follows the database state change; failed deletions are retried from the retained failed metadata on later runs.
+- Expired `READY` transfers are selected in bounded batches. The worker deletes only files addressed by validated UUID storage keys. It removes the transfer row (and cascading share-link rows) only after filesystem deletion succeeds. Expiration is enforced by download queries even if physical deletion is delayed.
+- For a non-expired `READY` transfer, a missing, non-regular, or size-mismatched final file changes the transfer and completed file row to `FAILED`. A filesystem permission/I/O error is not treated as proof of a missing file: the row and file are preserved and retried.
+- The worker compares a successful PostgreSQL metadata snapshot with a local storage inventory. Old `.part` and final UUID files with no database reference are removed after the same timeout grace. Recent orphan-looking files are skipped to avoid racing filesystem activity. Non-UUID entries, directories, and symlinks are ignored; cleanup never follows a symlink. Storage directories are checked against the configured root before reads, writes, inventory, or deletion.
+- If PostgreSQL cannot provide the required metadata snapshot, the orphan inventory sweep is skipped. Individual cleanup failures are logged using safe error codes and summary counts (`scanned`, `recovered`, `deleted`, `skipped`, `failed`); tokens, file contents, and absolute paths are not logged.
+
+Filesystem deletion is idempotent. If the process stops after a stale upload is marked `FAILED`, a later run retries deleting its key. For an expired transfer, the file is removed before the database row: if the process stops between those steps, the expired transfer and share links remain in PostgreSQL but downloads already reject them; the next run treats the missing file as success and removes the metadata. If a database operation fails before a filesystem delete, that delete is not attempted. There is no permanent cleanup audit table; failed transfer metadata is retained, while expired transfer rows and their share links are deleted after successful physical cleanup.
+
+The worker reads expired transfers in 100-row keyset pages so a repeatedly failing old row does not starve later rows. It uses the current local filesystem adapter and one-file schema. It does not yet provide distributed leases beyond PostgreSQL advisory locking, quarantine, deletion audit records, or disk-capacity policy. Symlinks and unrecognized entries are left in place for operator inspection.
 
 ---
 

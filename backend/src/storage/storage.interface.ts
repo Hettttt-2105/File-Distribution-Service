@@ -8,6 +8,7 @@ export interface StoreUploadOptions {
   readonly storageKey: string;
   readonly maxBytes: number;
   readonly onWritten: (sizeBytes: number) => Promise<void>;
+  readonly onActivity?: () => Promise<void> | undefined;
 }
 
 export interface StoredUpload {
@@ -21,9 +22,22 @@ export interface ReadRange {
   readonly end: number;
 }
 
+export interface StorageArtifact {
+  readonly storageKey: string;
+  readonly kind: 'temporary' | 'final';
+  readonly modifiedAt: Date;
+}
+
+export interface StorageInventory {
+  readonly artifacts: readonly StorageArtifact[];
+  readonly ignoredEntries: number;
+}
+
 export interface StorageAdapter {
   writeAndVerify(stream: UploadStream, options: StoreUploadOptions): Promise<StoredUpload>;
   inspectFile(storageKey: string, expectedSize: number): Promise<void>;
+  checkFile(storageKey: string, expectedSize: number): Promise<'available' | 'missing' | 'invalid'>;
   openReadStream(storageKey: string, expectedSize: number, range?: ReadRange): Promise<Readable>;
   delete(storageKey: string): Promise<void>;
+  listArtifacts(): Promise<StorageInventory>;
 }

@@ -11,6 +11,8 @@ const envSchema = z.object({
   STORAGE_ROOT: z.string().trim().min(1).default('./storage'),
   MAX_UPLOAD_BYTES: z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER).default(104_857_600),
   UPLOAD_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(3_600_000).default(900_000),
+  INCOMPLETE_UPLOAD_TIMEOUT_MS: z.coerce.number().int().min(60_000).max(2_592_000_000).default(86_400_000),
+  CLEANUP_INTERVAL_MS: z.coerce.number().int().min(1_000).max(86_400_000).default(300_000),
   FRONTEND_BASE_URL: z.string().url().refine((value) => {
     const protocol = new URL(value).protocol;
     return protocol === 'http:' || protocol === 'https:';
@@ -19,6 +21,14 @@ const envSchema = z.object({
     const protocol = new URL(value).protocol;
     return protocol === 'postgres:' || protocol === 'postgresql:';
   }, 'must be a PostgreSQL connection URL'),
+}).superRefine((value, context) => {
+  if (value.INCOMPLETE_UPLOAD_TIMEOUT_MS <= value.UPLOAD_TIMEOUT_MS) {
+    context.addIssue({
+      code: 'custom',
+      path: ['INCOMPLETE_UPLOAD_TIMEOUT_MS'],
+      message: 'must be longer than UPLOAD_TIMEOUT_MS so active uploads are not recovered',
+    });
+  }
 });
 
 export interface EnvConfig {
@@ -28,6 +38,8 @@ export interface EnvConfig {
   readonly storageRoot: string;
   readonly maxUploadBytes: number;
   readonly uploadTimeoutMs: number;
+  readonly incompleteUploadTimeoutMs: number;
+  readonly cleanupIntervalMs: number;
   readonly frontendBaseUrl: string;
 }
 
@@ -59,6 +71,8 @@ export function parseEnvironment(raw: NodeJS.ProcessEnv): EnvConfig {
     storageRoot: parsed.data.STORAGE_ROOT,
     maxUploadBytes: parsed.data.MAX_UPLOAD_BYTES,
     uploadTimeoutMs: parsed.data.UPLOAD_TIMEOUT_MS,
+    incompleteUploadTimeoutMs: parsed.data.INCOMPLETE_UPLOAD_TIMEOUT_MS,
+    cleanupIntervalMs: parsed.data.CLEANUP_INTERVAL_MS,
     frontendBaseUrl: parsed.data.FRONTEND_BASE_URL.replace(/\/$/, ''),
   });
 }

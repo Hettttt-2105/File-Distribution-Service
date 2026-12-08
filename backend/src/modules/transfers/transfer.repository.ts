@@ -41,6 +41,7 @@ async function inTransaction<T>(client: PoolClient, work: () => Promise<T>): Pro
 
 export interface TransferRepository {
   createPending(input: PendingTransferInput): Promise<void>;
+  touchActive(transferId: string): Promise<void>;
   markVerifying(transferId: string, fileId: string, sizeBytes: number): Promise<void>;
   markCompleted(input: CompletedTransferInput): Promise<CompletedTransfer>;
   markFailed(transferId: string, fileId: string, failureCode: string): Promise<void>;
@@ -68,6 +69,15 @@ export class PostgresTransferRepository implements TransferRepository {
     } finally {
       client.release();
     }
+  }
+
+  async touchActive(transferId: string): Promise<void> {
+    const result = await this.database.query(
+      `UPDATE transfers SET updated_at = NOW()
+       WHERE id = $1 AND status IN ('UPLOADING', 'VERIFYING')`,
+      [transferId]
+    );
+    if (result.rowCount !== 1) throw new Error('Transfer is no longer active');
   }
 
   async markVerifying(transferId: string, fileId: string, sizeBytes: number): Promise<void> {

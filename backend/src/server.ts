@@ -2,11 +2,23 @@ import type { Server } from 'node:http';
 import { createApp } from './app';
 import { checkDatabaseHealth, closeDatabasePool } from './config/database';
 import { env } from './config/env';
+import path from 'node:path';
+import { LocalStorageAdapter } from './storage/local-storage.adapter';
+import { PostgresCleanupRepository } from './modules/cleanup/cleanup.repository';
+import { CleanupWorker } from './modules/cleanup/cleanup.worker';
 
 const SHUTDOWN_TIMEOUT_MS = 10_000;
 
 async function startServer(): Promise<void> {
   const app = createApp();
+  const cleanupWorker = new CleanupWorker(
+    new PostgresCleanupRepository(),
+    new LocalStorageAdapter(path.resolve(process.cwd(), env.storageRoot)),
+    {
+      intervalMs: env.cleanupIntervalMs,
+      incompleteUploadTimeoutMs: env.incompleteUploadTimeoutMs,
+    }
+  );
 
   const initialDbHealth = await checkDatabaseHealth();
   if (initialDbHealth.ok) {
@@ -21,6 +33,7 @@ async function startServer(): Promise<void> {
     );
   });
   server.requestTimeout = env.uploadTimeoutMs;
+  cleanupWorker.start();
 
   let shuttingDown = false;
 
@@ -39,6 +52,7 @@ async function startServer(): Promise<void> {
     forceExitTimer.unref();
 
     try {
+      await cleanupWorker.stop();
       await new Promise<void>((resolve, reject) => {
         server.close((err) => {
           if (err) {

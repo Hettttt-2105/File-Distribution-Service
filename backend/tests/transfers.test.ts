@@ -20,11 +20,20 @@ async function temporaryRoot(): Promise<string> {
 
 class MemoryTransferRepository implements TransferRepository {
   readonly rows = new Map<string, { file: PendingTransferInput; status: string; sizeBytes: number; sha256?: string }>();
+  readonly touchStatuses: string[] = [];
   failCreate = false;
 
   async createPending(input: PendingTransferInput): Promise<void> {
     if (this.failCreate) throw new Error('database insert failed');
     this.rows.set(input.transferId, { file: input, status: 'UPLOADING', sizeBytes: 0 });
+  }
+
+  async touchActive(transferId: string): Promise<void> {
+    const row = this.rows.get(transferId);
+    if (!row || (row.status !== 'UPLOADING' && row.status !== 'VERIFYING')) {
+      throw new Error('Transfer is no longer active');
+    }
+    this.touchStatuses.push(row.status);
   }
 
   async markVerifying(transferId: string, _fileId: string, sizeBytes: number): Promise<void> {
@@ -54,7 +63,7 @@ class MemoryTransferRepository implements TransferRepository {
   }
 }
 
-async function createUploadTestContext(maxUploadBytes = 100): Promise<{
+async function createUploadTestContext(maxUploadBytes = 100, heartbeatIntervalMs = 30_000): Promise<{
   app: ReturnType<typeof createApp>;
   root: string;
   repository: MemoryTransferRepository;
@@ -63,7 +72,7 @@ async function createUploadTestContext(maxUploadBytes = 100): Promise<{
   const root = await temporaryRoot();
   const repository = new MemoryTransferRepository();
   const storage = new LocalStorageAdapter(root);
-  const service = new TransferService(repository, storage, { maxUploadBytes });
+  const service = new TransferService(repository, storage, { maxUploadBytes, heartbeatIntervalMs });
   return {
     app: createApp({
       health: {
@@ -96,6 +105,17 @@ describe('single-file upload flow', () => {
       message: 'File uploaded and verified',
       data: { originalName: 'sample.txt', sizeBytes: 13 },
     });
+    expect([...context.repository.rows.values()][0]?.status).toBe('READY');
+  });
+
+  it('refreshes transfer activity while streaming and verifying a long upload', async () => {
+    const context = await createUploadTestContext(100, 0);
+    await request(context.app)
+      .post('/api/transfers/upload')
+      .attach('file', Buffer.from('heartbeat payload'), 'heartbeat.txt')
+      .expect(201);
+    expect(context.repository.touchStatuses).toContain('UPLOADING');
+    expect(context.repository.touchStatuses).toContain('VERIFYING');
     expect([...context.repository.rows.values()][0]?.status).toBe('READY');
   });
 
