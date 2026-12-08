@@ -11,6 +11,10 @@ const envSchema = z.object({
   STORAGE_ROOT: z.string().trim().min(1).default('./storage'),
   MAX_UPLOAD_BYTES: z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER).default(104_857_600),
   UPLOAD_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(3_600_000).default(900_000),
+  FRONTEND_BASE_URL: z.string().url().refine((value) => {
+    const protocol = new URL(value).protocol;
+    return protocol === 'http:' || protocol === 'https:';
+  }, 'must use http:// or https://').default('http://localhost:5173'),
   DATABASE_URL: z.string().trim().min(1).url().refine((value) => {
     const protocol = new URL(value).protocol;
     return protocol === 'postgres:' || protocol === 'postgresql:';
@@ -24,6 +28,7 @@ export interface EnvConfig {
   readonly storageRoot: string;
   readonly maxUploadBytes: number;
   readonly uploadTimeoutMs: number;
+  readonly frontendBaseUrl: string;
 }
 
 function loadRootEnv(): void {
@@ -54,6 +59,7 @@ export function parseEnvironment(raw: NodeJS.ProcessEnv): EnvConfig {
     storageRoot: parsed.data.STORAGE_ROOT,
     maxUploadBytes: parsed.data.MAX_UPLOAD_BYTES,
     uploadTimeoutMs: parsed.data.UPLOAD_TIMEOUT_MS,
+    frontendBaseUrl: parsed.data.FRONTEND_BASE_URL.replace(/\/$/, ''),
   });
 }
 

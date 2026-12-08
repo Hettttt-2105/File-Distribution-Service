@@ -1,6 +1,7 @@
 import { useRef, useState, type ChangeEvent } from 'react';
 import { uploadFile } from '../services/transferService';
-import type { TransferUploadResult } from '../types/transfer';
+import { createShareLink, listShareLinks, revokeShareLink } from '../services/shareService';
+import type { ShareLinkRecord, TransferUploadResult } from '../types/transfer';
 
 export const MAX_UPLOAD_SIZE_BYTES = 100 * 1024 * 1024;
 
@@ -24,11 +25,18 @@ export function UploadPanel() {
   const [progress, setProgress] = useState(0);
   const [error, setError] = useState('');
   const [result, setResult] = useState<TransferUploadResult | null>(null);
+  const [links, setLinks] = useState<readonly ShareLinkRecord[]>([]);
+  const [createdUrl, setCreatedUrl] = useState('');
+  const [shareBusy, setShareBusy] = useState(false);
+  const [shareMessage, setShareMessage] = useState('');
 
   const chooseFile = (event: ChangeEvent<HTMLInputElement>) => {
     const nextFile = event.currentTarget.files?.[0] ?? null;
     setFile(nextFile);
     setResult(null);
+    setLinks([]);
+    setCreatedUrl('');
+    setShareMessage('');
     setError(nextFile && nextFile.size > MAX_UPLOAD_SIZE_BYTES
       ? 'This file exceeds Relay’s 100 MB upload limit.'
       : '');
@@ -40,6 +48,8 @@ export function UploadPanel() {
     if (!file || file.size > MAX_UPLOAD_SIZE_BYTES || uploadRef.current) return;
     setError('');
     setResult(null);
+    setLinks([]);
+    setCreatedUrl('');
     setProgress(0);
     setState('uploading');
 
@@ -59,6 +69,39 @@ export function UploadPanel() {
   };
 
   const cancelUpload = () => uploadRef.current?.cancel();
+
+  const createLink = async () => {
+    if (!result || shareBusy) return;
+    setShareBusy(true);
+    setShareMessage('');
+    try {
+      const link = await createShareLink(result.transferId, result.managementToken);
+      setCreatedUrl(link.url);
+      setLinks([link]);
+    } catch (reason) {
+      setShareMessage(reason instanceof Error ? reason.message : 'Could not create a share link.');
+    } finally {
+      setShareBusy(false);
+    }
+  };
+
+  const refreshLinks = async () => {
+    if (!result) return;
+    try { setLinks(await listShareLinks(result.transferId, result.managementToken)); }
+    catch (reason) { setShareMessage(reason instanceof Error ? reason.message : 'Could not refresh share status.'); }
+  };
+
+  const revokeLink = async (link: ShareLinkRecord) => {
+    if (!result || shareBusy) return;
+    setShareBusy(true);
+    try {
+      const updated = await revokeShareLink(result.transferId, link.id, result.managementToken);
+      setLinks((current) => current.map((item) => item.id === updated.id ? updated : item));
+      setCreatedUrl('');
+      setShareMessage('Share link revoked.');
+    } catch (reason) { setShareMessage(reason instanceof Error ? reason.message : 'Could not revoke this link.'); }
+    finally { setShareBusy(false); }
+  };
 
   return (
     <section className="upload-placeholder upload-panel" aria-label="Upload a file">
@@ -110,7 +153,23 @@ export function UploadPanel() {
             <div><dt>SHA-256</dt><dd className="upload-hash">{result.sha256}</dd></div>
             <div><dt>Expires</dt><dd>{formatDate(result.expiresAt)}</dd></div>
           </dl>
-          <p>Integrity verified. Download and sharing links will be added in a later milestone.</p>
+          <p>Integrity verified. Create a temporary link to share this file securely.</p>
+          <div className="share-actions">
+            <button type="button" className="upload-button upload-button--primary" onClick={() => void createLink()} disabled={shareBusy || links.some((link) => link.status === 'active')}>
+              {shareBusy ? 'Working…' : links.some((link) => link.status === 'active') ? 'Active share link' : 'Create share link'}
+            </button>
+            {links.length > 0 && <button type="button" className="upload-button upload-button--active" onClick={() => void refreshLinks()} disabled={shareBusy}>Refresh status</button>}
+          </div>
+          {createdUrl && links.some((link) => link.status === 'active') && <div className="share-link-box">
+            <label htmlFor="share-url">Share URL</label>
+            <input id="share-url" readOnly value={createdUrl} onFocus={(event) => event.currentTarget.select()} />
+            <button type="button" className="upload-button upload-button--active" onClick={() => void navigator.clipboard.writeText(createdUrl).then(() => setShareMessage('Link copied.')).catch(() => setShareMessage('Select and copy the link above.'))}>Copy link</button>
+          </div>}
+          {links.map((link) => <div className="share-status-row" key={link.id}>
+            <span>Link status: <strong>{link.status}</strong> · expires {formatDate(link.expiresAt)}</span>
+            {link.status === 'active' && <button type="button" className="upload-button upload-button--active" onClick={() => void revokeLink(link)} disabled={shareBusy}>Revoke</button>}
+          </div>)}
+          {shareMessage && <p className="upload-message" role="status">{shareMessage}</p>}
         </div>
       )}
     </section>

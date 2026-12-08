@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { mkdir, rename, unlink } from 'node:fs/promises';
+import { lstat, mkdir, open, realpath, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import type { StorageAdapter, StoreUploadOptions, StoredUpload, UploadStream } from './storage.interface';
+import type { ReadRange, StorageAdapter, StoreUploadOptions, StoredUpload, UploadStream } from './storage.interface';
 import { AppError } from '../utils/app-error';
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -64,6 +64,37 @@ export class LocalStorageAdapter implements StorageAdapter {
     ]);
   }
 
+  async inspectFile(storageKey: string, expectedSize: number): Promise<void> {
+    const filePath = await this.resolveSafeFilePath(storageKey);
+    let handle;
+    try {
+      handle = await open(filePath, 'r');
+      const info = await handle.stat();
+      if (!info.isFile() || info.size !== expectedSize) this.throwUnavailable();
+    } catch {
+      this.throwUnavailable();
+    } finally {
+      await handle?.close().catch(() => undefined);
+    }
+  }
+
+  async openReadStream(storageKey: string, expectedSize: number, range?: ReadRange) {
+    const filePath = await this.resolveSafeFilePath(storageKey);
+    let handle;
+    try {
+      handle = await open(filePath, 'r');
+      const info = await handle.stat();
+      if (!info.isFile() || info.size !== expectedSize) this.throwUnavailable();
+      const options = range
+        ? { autoClose: true, start: range.start, end: range.end }
+        : { autoClose: true };
+      return handle.createReadStream(options);
+    } catch {
+      await handle?.close().catch(() => undefined);
+      this.throwUnavailable();
+    }
+  }
+
   private async hashFile(filePath: string): Promise<{ sizeBytes: number; sha256: string }> {
     const hash = createHash('sha256');
     let sizeBytes = 0;
@@ -77,8 +108,31 @@ export class LocalStorageAdapter implements StorageAdapter {
 
   private assertStorageKey(storageKey: string): void {
     if (!UUID_PATTERN.test(storageKey)) {
-      throw new AppError('Invalid internal storage identifier', 400, 'INVALID_STORAGE_KEY');
+      this.throwUnavailable();
     }
+  }
+
+  private async resolveSafeFilePath(storageKey: string): Promise<string> {
+    this.assertStorageKey(storageKey);
+    try {
+      const finalDirectory = await realpath(path.join(this.rootDirectory, 'final'));
+      const candidate = path.join(finalDirectory, storageKey);
+      const entry = await lstat(candidate);
+      if (!entry.isFile() || entry.isSymbolicLink()) this.throwUnavailable();
+
+      const resolved = await realpath(candidate);
+      const relative = path.relative(finalDirectory, resolved);
+      if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+        this.throwUnavailable();
+      }
+      return resolved;
+    } catch {
+      this.throwUnavailable();
+    }
+  }
+
+  private throwUnavailable(): never {
+    throw new AppError('Shared file is unavailable', 404, 'SHARE_UNAVAILABLE');
   }
 
   private async removeIfExists(filePath: string): Promise<void> {

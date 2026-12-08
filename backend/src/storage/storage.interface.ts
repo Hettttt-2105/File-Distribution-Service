@@ -16,7 +16,14 @@ export interface StoredUpload {
   readonly sha256: string;
 }
 
+export interface ReadRange {
+  readonly start: number;
+  readonly end: number;
+}
+
 export interface StorageAdapter {
   writeAndVerify(stream: UploadStream, options: StoreUploadOptions): Promise<StoredUpload>;
+  inspectFile(storageKey: string, expectedSize: number): Promise<void>;
+  openReadStream(storageKey: string, expectedSize: number, range?: ReadRange): Promise<Readable>;
   delete(storageKey: string): Promise<void>;
 }

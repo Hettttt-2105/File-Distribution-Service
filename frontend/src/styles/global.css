@@ -397,6 +397,16 @@ body {
   font-size: 0.8rem;
 }
 
+.share-actions, .share-status-row { display: flex; justify-content: center; align-items: center; flex-wrap: wrap; gap: 0.6rem; margin-top: 0.85rem; }
+.share-link-box { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.5rem; margin-top: 0.85rem; }
+.share-link-box label { grid-column: 1 / -1; color: #475569; font-size: 0.78rem; font-weight: 600; }
+.share-link-box input { min-width: 0; padding: 0.6rem; border: 1px solid #cbd5e1; border-radius: 8px; color: #334155; }
+.share-status-row { justify-content: space-between; color: #475569; font-size: 0.82rem; }
+.share-card { border-style: solid; }
+.share-card .upload-title { margin-bottom: 0.5rem; }
+.shared-file-name { margin: 0.75rem auto 0; font-weight: 600; overflow-wrap: anywhere; }
+.download-button { display: inline-block; margin-top: 0.5rem; text-decoration: none; cursor: pointer; }
+
 @media (max-width: 520px) {
   .upload-placeholder {
     padding: 1.75rem 1rem;

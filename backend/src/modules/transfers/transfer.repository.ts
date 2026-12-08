@@ -7,6 +7,7 @@ export interface PendingTransferInput {
   readonly originalName: string;
   readonly storageKey: string;
   readonly mimeType: string;
+  readonly managementTokenHash: string;
 }
 
 export interface CompletedTransferInput extends PendingTransferInput {
@@ -53,9 +54,9 @@ export class PostgresTransferRepository implements TransferRepository {
     try {
       await inTransaction(client, async () => {
         await client.query(
-          `INSERT INTO transfers (id, status, total_size_bytes, file_count)
-           VALUES ($1, 'UPLOADING', 0, 1)`,
-          [input.transferId]
+          `INSERT INTO transfers (id, status, total_size_bytes, file_count, manage_token_hash)
+           VALUES ($1, 'UPLOADING', 0, 1, $2)`,
+          [input.transferId, input.managementTokenHash]
         );
         await client.query(
           `INSERT INTO transfer_files

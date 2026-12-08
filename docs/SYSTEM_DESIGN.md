@@ -404,7 +404,7 @@ To prevent split-brain corruption between disk bytes, the C++ engine checkpoint 
 ## 7. Database Design (Proposed PostgreSQL Schema)
 
 > [!NOTE]
-> The full schema below remains the proposed MVP design. Applied migration `003_create_transfers.sql` implements only the initial one-file upload subset (`transfers` and `transfer_files`); users, sessions, chunks, links, and download-event tables remain future work. The schema is designed for the single-link MVP while allowing multiple share links later by relaxing the `share_links(transfer_id)` constraint if needed.
+> The full schema below remains the proposed MVP design. Applied migration `003_create_transfers.sql` implements one-file transfer metadata; migration `004_create_share_links.sql` adds nullable guest management-token hashes and the single-link `share_links` table. Users, sessions, chunks, and download-event tables remain future work. The schema is designed for one active link per transfer.
 
 ### 7.1 Separate Entity Lifecycles
 
@@ -587,6 +587,11 @@ erDiagram
 | Module | Method & URL | Auth | Purpose |
 | :--- | :--- | :--- | :--- |
 | **Phase 1 Upload** | `POST /api/transfers/upload` | Public | Stream one multipart file to local storage, verify SHA-256, and persist transfer metadata; no sharing or download link is created yet. |
+| **Phase 2 Sharing** | `POST /api/transfers/:transferId/share-links` | Bearer `manage_token` | Create one active share link; return its public URL once. |
+| **Phase 2 Sharing** | `GET /api/transfers/:transferId/share-links` | Bearer `manage_token` | Inspect link status without returning token material. |
+| **Phase 2 Sharing** | `DELETE /api/transfers/:transferId/share-links/:shareLinkId` | Bearer `manage_token` | Revoke the link idempotently. |
+| **Phase 2 Recipient** | `GET /api/share/:token/info` | Public share token | Return shared filename, size, and expiry without storage identifiers. |
+| **Phase 2 Download** | `GET` / `HEAD /api/share/:token` | Public share token | Stream the file with Range support; multi-range requests fall back to full-file `200`. |
 | **Auth** | `POST /api/auth/register` | Public | Create user (`Argon2id`) |
 | **Auth** | `POST /api/auth/login` | Public | Issue access JWT + rotating `HttpOnly` refresh cookie (`user_sessions`) |
 | **Auth** | `POST /api/auth/refresh` | Refresh Cookie + CSRF | Rotate refresh token (reuse revokes entire `family_id`) |

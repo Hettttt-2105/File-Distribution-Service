@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { StorageAdapter, UploadStream } from '../../storage/storage.interface';
 import { AppError } from '../../utils/app-error';
 import type { CompletedTransfer, PendingTransferInput, TransferRepository } from './transfer.repository';
+import { generateOpaqueToken, hashOpaqueToken } from './token';
 
 export interface UploadFileMetadata {
   readonly originalName: string;
@@ -12,6 +13,10 @@ export interface UploadLimits {
   readonly maxUploadBytes: number;
 }
 
+export interface CompletedUpload extends CompletedTransfer {
+  readonly managementToken: string;
+}
+
 export class TransferService {
   constructor(
     private readonly repository: TransferRepository,
@@ -19,15 +24,17 @@ export class TransferService {
     private readonly limits: UploadLimits
   ) {}
 
-  async uploadFile(stream: UploadStream, metadata: UploadFileMetadata): Promise<CompletedTransfer> {
+  async uploadFile(stream: UploadStream, metadata: UploadFileMetadata): Promise<CompletedUpload> {
     const transferId = randomUUID();
     const fileId = randomUUID();
+    const managementToken = generateOpaqueToken();
     const pending: PendingTransferInput = {
       transferId,
       fileId,
       originalName: metadata.originalName,
       storageKey: randomUUID(),
       mimeType: metadata.mimeType,
+      managementTokenHash: hashOpaqueToken(managementToken),
     };
 
     // Persist PENDING metadata before consuming bytes, so failed uploads are never READY.
@@ -38,7 +45,7 @@ export class TransferService {
         maxBytes: this.limits.maxUploadBytes,
         onWritten: (sizeBytes) => this.repository.markVerifying(transferId, fileId, sizeBytes),
       });
-      return await this.repository.markCompleted({ ...pending, ...stored });
+      return { ...(await this.repository.markCompleted({ ...pending, ...stored })), managementToken };
     } catch (error) {
       await this.cleanupFailedUpload(pending, error);
       throw error;

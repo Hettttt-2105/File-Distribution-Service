@@ -14,6 +14,7 @@ function isUploadResult(value: unknown): value is TransferUploadResult {
     typeof data.sha256 === 'string' &&
     typeof data.createdAt === 'string' &&
     typeof data.expiresAt === 'string'
+    && typeof data.managementToken === 'string'
   );
 }
 
