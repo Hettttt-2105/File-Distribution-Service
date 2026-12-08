@@ -7,3 +7,6 @@ dist/
 *.local
 /storage/
 /backend/storage/
+/relay-data/
+/relay-engine/relay-data/
+/relay-engine/build*/

@@ -96,11 +96,11 @@ Relay follows a **modular monolith + dedicated C++ transfer-engine service** dep
 - **Clear Separation of Responsibilities:** Node.js owns external HTTPS/REST, authentication, database transactions, and sharing policies; `relay-engine` (C++) owns low-level binary framing, positioned file I/O (`pwrite`), explicit `fdatasync`/checkpoint durability, bounded native worker threads, and OpenSSL `EVP_sha256` verification.
 - **No Assumed Speedup:** Retaining C++ does **not** automatically make Relay faster than Node.js—especially since browsers still upload over HTTPS through Node.js before reaching `relay-engine`. Any throughput, CPU, or memory advantage must be empirically proven in Phase 6 benchmarks against a pure Node.js streaming baseline (Section 13.2).
 
-### 3.3 Development Environment (Windows Host + POSIX C++)
+### 3.3 Development Environment (Windows Host + Portable Engine Interfaces)
 
-Because the developer uses **Windows** while the existing C++ prototype and target server rely on POSIX APIs (`<sys/socket.h>`, Unix Domain Sockets, `pwrite`, `fdatasync`, `pthread`):
-- **Recommended Workflow:** Develop inside **WSL2 (Ubuntu)** with **Docker Desktop (WSL2 backend)**, `g++`/`clang++`, `cmake`, and VS Code Remote-WSL.
-- **No Native Winsock Rewrite:** Do not rewrite the POSIX C++ engine for native Win32/Winsock; Linux containers via WSL2 provide identical local-to-production behavior.
+The original Computer Networks prototypes remain POSIX-specific and are unchanged. The new `relay-engine` TCP transport isolates Winsock2 and POSIX socket operations behind a platform-neutral C++ interface. Phase 4.3 adds the bounded application-level chunk protocol and session model; Phase 4.4 adds staging files, positioned writes, and OpenSSL SHA-256 verification. These phases have been built and tested on native Windows with MSYS2 UCRT64 GCC 16.2.0, CMake, Ninja, and OpenSSL; Docker and WSL2 were not required. The Linux implementation is retained in source but has not yet been verified by a Linux build.
+
+The broader deployment topology in this document still describes Linux/container deployment and a private Unix Domain Socket as the preferred internal production transport. The current engine is synchronous and unauthenticated, with loopback TCP, in-memory sessions, and local staging files. It does not replace the future UDS/authenticated transport decision and must not receive backend requests before authentication is implemented.
 
 ---
 
@@ -645,6 +645,8 @@ erDiagram
 
 ## 9. C++ Transfer Engine Design (Redesigned)
 
+**Implementation status:** Phase 4.3 provides framed application messages and validates chunk/session state in memory. Phase 4.4 implements staging-file creation, safe positioned chunk writes, chunk SHA-256 verification, and whole-file hashing at finalization. Durable session checkpoints, restart recovery, and publication of finalized files remain planned.
+
 - **Deployment Choice:** Separate long-lived C++17/20 daemon (`relay-engine`) inside its own Docker container sharing a mounted `/data/relay_storage` volume and a Unix Domain Socket (`/var/run/relay/engine.sock`, fallback `127.0.0.1` TCP) with Node.js. Provides crash isolation, bounded native memory, and clean socket engineering without N-API V8 coupling.
 - **Responsibilities of `relay-engine`:**
   1. **Chunk Ingestion & Processing:** Reads framed chunks via a `BufferedSocket` (eliminating the 1-byte `recv()` loop in existing `common.hpp`).
@@ -659,34 +661,43 @@ erDiagram
 ## 10. C++ Internal Transfer Protocol Design
 
 ### 10.1 Wire Framing & Trust Boundary
-- **Byte Order:** Network Byte Order (Big-Endian) for all integer header fields (`uint32_t`, `uint16_t`, `uint64_t`).
-- **Protocol Version:** `0x01`.
-- **Trust Boundary:** Socket sits on a private Unix Domain Socket (`chmod 0600` shared UID/GID between `api` and `engine` containers). If local TCP is used in dev, the connection begins with an `AUTH <ENGINE_SHARED_SECRET>` handshake before accepting operations.
-- **Timeouts & Partial I/O:** Uses `send_all`/`recv_exact` with `EINTR` retry, `SO_RCVTIMEO = 15s`, `SO_SNDTIMEO = 15s`, and per-request deadlines.
+
+**Implemented transport and staging transfer protocol — Phases 4.2–4.4:** `relay-engine` implements the 14-byte loopback TCP frame below, version `0x01`, with a 1 MiB default maximum payload. The server binds only to IPv4 loopback, uses Winsock2 on Windows and POSIX sockets on Linux behind a platform-neutral API, has finite connection and whole-frame I/O deadlines, and processes one client at a time. Existing transport opcodes remain `0x01 PING`, `0x02 PONG`, `0x03 ERROR`, and `0x04 SHUTDOWN`. Phase 4.3 adds application opcodes `0x10`–`0x16`; Phase 4.4 creates staging files, writes chunks at validated offsets, and calculates/verifies SHA-256. Session metadata remains in memory and is not crash-recoverable; staged bytes are not published or cleaned up yet. The protocol remains unauthenticated and must not receive backend requests until authentication and authorization are implemented.
+
+The 14-byte frame remains the shared transport envelope; application payload serialization is separately defined and length-prefixed. Any incompatible envelope change requires an explicit protocol version plan.
+
+- **Future trust boundary:** Prefer a private Unix Domain Socket with restrictive permissions in Linux deployment. Any local TCP deployment must authenticate the backend before accepting operations. Loopback binding alone is not authentication.
+- **Timeout and partial-I/O policy:** Complete send/receive loops, interrupted-call handling, bounded frame sizes, and one absolute deadline per complete frame are implemented. The application has no multi-frame session deadline yet.
 
 ```text
-Fixed Binary Frame Header (20 bytes, Big-Endian):
-+---------------+---------+--------+--------+------------+-------------+-------------+
-| Magic (4B)    | Ver(1B) | Op(1B) | Flg(1B)| Rsv (1B)   | HeaderLen(4B)| PayloadLen(4B) | RequestId (4B) |
-| 'R''L''Y''1'  | 0x01    | OpCode | Flags  | 0x00       | <= 16 KiB   | <= 16 MiB   | uint32_t       |
-+---------------+---------+--------+--------+------------+-------------+-------------+
-Followed by: [HeaderLen bytes UTF-8 JSON metadata] + [PayloadLen bytes raw binary chunk]
+Phase 4.2 implemented fixed header (14 bytes, Big-Endian):
++----------------+-----------+----------+----------------+-------------------+
+| Magic (4 bytes)| Version(1)| Opcode(1)| Request ID (4) | Payload length (4)|
+| ASCII "RLY1"   | 0x01      | see list | uint32_t       | uint32_t          |
++----------------+-----------+----------+----------------+-------------------+
+Followed by exactly Payload length bytes.
+
+Phase 4.3 keeps this header and places explicitly encoded application fields
+inside its payload; no second TCP framing protocol or JSON metadata envelope
+is introduced.
 ```
-*(Note: HeaderLen + PayloadLen limits are strictly enforced before allocating buffers to prevent OOM DoS.)*
+The implemented codec validates magic, version, opcode, and maximum payload length before allocating the frame payload. Transport ERROR payloads start with a 2-byte Big-Endian internal error code followed by a UTF-8 message. Application messages have independent serializers, explicit string and binary lengths, strict UUID/hash syntax checks, chunk geometry validation, and configured resource bounds.
 
 ### 10.2 Operation Codes (Phased Rollout)
 
-**Initial MVP Operations (Phase 3 — Keep Protocol Minimal First):**
-1. `0x01 PING` -> Returns `RESP_OK` (`{ status: "ok", queue_depth, active_workers }`) for Docker health checks and connection pool liveness.
-2. `0x02 INIT_FILE` -> `{ transfer_id, file_id, file_size, chunk_size, total_chunks }` -> Pre-creates `.part` & `.ckpt` directory safely, validates free space, returns `RESP_OK`.
-3. `0x03 CHUNK_PUT` -> `{ transfer_id, file_id, chunk_index, offset, size, chunk_sha256 }` + `<size raw bytes>` -> Acquires chunk lock, verifies bounds & SHA-256, `pwrite` + `fdatasync`, appends `.ckpt` + `fdatasync`, returns `RESP_OK` (`{ status: "COMMITTED" | "ALREADY_COMMITTED" }`) or `RESP_ERR` (`ERR_CHECKSUM`, `ERR_BOUNDS`, `ERR_CONFLICT`, `ERR_BUSY`, `ERR_DISK_FULL`).
+**Implemented application operations — Phase 4.3:**
 
-**Later Operations (Phase 4 — Reliability & Finalization):**
-4. `0x04 STATUS_QUERY` -> `{ transfer_id, file_id }` -> Validates `.ckpt` records and `.part` size, returns committed chunk index list/bitmap.
-5. `0x05 FINALIZE_FILE` -> `{ transfer_id, file_id, expected_file_sha256 }` -> Streams `.part` through `EVP_sha256()`, verifies full digest, atomically `rename()`s `.part` to `final/<transfer_id>/<file_id>`, removes file's `.ckpt` once all files complete.
-6. `0x06 ABORT_TRANSFER` -> `{ transfer_id }` -> Releases locks/FDs and deletes `<tmp>/<transfer_id>` cleanly.
+| Opcode | Message | Current behavior |
+|---:|---|---|
+| `0x10` | `BEGIN_TRANSFER` | Validates IDs, size, chunk geometry, optional digest syntax, and limits; creates a staging file and in-memory session. |
+| `0x11` | `BEGIN_TRANSFER_ACK` | Returns accepted geometry and session state. |
+| `0x12` | `CHUNK_DATA` | Validates geometry, verifies chunk SHA-256, writes at the validated offset, syncs, then records the receipt. |
+| `0x13` | `CHUNK_ACK` | Returns accepted/rejected status and an error code. |
+| `0x14` | `FINALIZE_TRANSFER` | Requires all chunk receipts, hashes the complete staging file, compares the optional expected whole-file hash, then changes in-memory state to finalized. |
+| `0x15` | `FINALIZE_TRANSFER_ACK` | Returns completion and missing-chunk count. |
+| `0x16` | `TRANSFER_ERROR` | Returns an application error code and length-prefixed message. |
 
-**Standard Response Format:** Same 20-byte header echoing `RequestId` (`Op = 0x80 RESP_OK` or `0x81 RESP_ERR`) with JSON body `{ code, message, retryable }`.
+Transport opcodes `0x01`–`0x04` remain unchanged. Application integer fields are Big Endian; strings and binary chunk data carry explicit lengths. Chunk indexes are zero-based and offsets equal `index * chunk_size`; the last chunk may be shorter. Duplicate chunks are rehashed and idempotent only when offset, size, expected hash, and actual content digest match; accepted retries do not rewrite the range. A chunk receipt is recorded only after the positioned write and file sync succeed. Whole-file SHA-256 is always calculated at finalization and compared when the optional expected digest was provided. Finalization leaves the `.part` file in staging and is not durable because session metadata is memory-only. Authentication and authorization are required before backend requests are permitted.
 
 ---
 
