@@ -32,6 +32,18 @@ public:
         const TransferId& transfer_id,
         const FileId& file_id) = 0;
 
+    [[nodiscard]] virtual common::EngineError read_at(
+        const TransferId& transfer_id,
+        const FileId& file_id,
+        std::uint64_t offset,
+        std::span<std::byte> data) = 0;
+
+    // A successful return means the staging pathname has been removed. Failure
+    // leaves ownership with the caller, which must retain its accounting.
+    [[nodiscard]] virtual common::EngineError remove_staging_file(
+        const TransferId& transfer_id,
+        const FileId& file_id) = 0;
+
     [[nodiscard]] virtual common::EngineError sha256_file(
         const TransferId& transfer_id,
         const FileId& file_id,

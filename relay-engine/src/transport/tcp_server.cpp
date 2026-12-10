@@ -4,12 +4,12 @@
 #include "relay/transfer/protocol.hpp"
 
 #include <chrono>
+#include <iostream>
 #include <string>
 #include <utility>
 
 namespace relay::transport {
 namespace {
-constexpr unsigned int kMaxConsecutiveApplicationErrors = 8;
 }
 
 TcpServer::TcpServer(engine::EngineConfig config)
@@ -53,10 +53,18 @@ common::EngineError TcpServer::run() {
     }
 
     common::EngineError result;
+    auto next_cleanup = std::chrono::steady_clock::now();
     while (!stop_requested_.load()) {
         TcpSocket client;
         const auto accept_error = listener_.accept(client, std::chrono::milliseconds{100});
         if (accept_error.code == common::ErrorCode::Timeout) {
+            if (std::chrono::steady_clock::now() >= next_cleanup) {
+                const auto cleanup_error = transfers_.cleanup_inactive();
+                if (!cleanup_error.ok()) {
+                    std::cerr << "Transfer cleanup failed: " << cleanup_error.message << '\n';
+                }
+                next_cleanup = std::chrono::steady_clock::now() + std::chrono::seconds{1};
+            }
             continue;
         }
         if (!accept_error.ok()) {
@@ -89,7 +97,16 @@ common::EngineError TcpServer::run() {
 
 common::EngineError TcpServer::serve_client(TcpSocket& client) {
     const auto timeout = std::chrono::milliseconds{config_.io_timeout_ms};
-    unsigned int consecutive_application_errors = 0;
+    std::size_t consecutive_invalid_requests = 0;
+    const auto send_rejection = [&](const Frame& frame) -> common::EngineError {
+        ++consecutive_invalid_requests;
+        const auto send_error = detail::send_frame(client, frame, config_.max_payload_bytes, timeout);
+        if (!send_error.ok()) return send_error;
+        if (consecutive_invalid_requests >= config_.max_invalid_requests_per_connection) {
+            return {common::ErrorCode::ProtocolError, "too many consecutive invalid requests"};
+        }
+        return {};
+    };
     while (!stop_requested_.load()) {
         Frame request;
         FrameHeader header;
@@ -112,10 +129,8 @@ common::EngineError TcpServer::serve_client(TcpSocket& client) {
                     request.request_id,
                     common::ErrorCode::InvalidArgument,
                     "PING payload must be empty");
-                const auto send_error = detail::send_frame(client, error_frame, config_.max_payload_bytes, timeout);
-                if (!send_error.ok()) {
-                    return send_error;
-                }
+                const auto rejection_error = send_rejection(error_frame);
+                if (!rejection_error.ok()) return rejection_error;
                 continue;
             }
 
@@ -126,6 +141,7 @@ common::EngineError TcpServer::serve_client(TcpSocket& client) {
             if (!send_error.ok()) {
                 return send_error;
             }
+            consecutive_invalid_requests = 0;
             continue;
         }
 
@@ -156,8 +172,8 @@ common::EngineError TcpServer::serve_client(TcpSocket& client) {
             } else {
                 application_response = transfer::TransferError{application_error.code, application_error.message};
             }
-            if (application_error.ok()) consecutive_application_errors = 0;
-            else ++consecutive_application_errors;
+            if (application_error.ok()) consecutive_invalid_requests = 0;
+            else ++consecutive_invalid_requests;
 
             Frame response;
             response.request_id = request.request_id;
@@ -171,7 +187,7 @@ common::EngineError TcpServer::serve_client(TcpSocket& client) {
             if (!encode_error.ok()) return encode_error;
             const auto send_error = detail::send_frame(client, response, config_.max_payload_bytes, timeout);
             if (!send_error.ok()) return send_error;
-            if (consecutive_application_errors >= kMaxConsecutiveApplicationErrors) return application_error;
+            if (consecutive_invalid_requests >= config_.max_invalid_requests_per_connection) return application_error;
             continue;
         }
 
@@ -179,10 +195,8 @@ common::EngineError TcpServer::serve_client(TcpSocket& client) {
             request.request_id,
             common::ErrorCode::ProtocolError,
             "unsupported opcode for a client request");
-        const auto send_error = detail::send_frame(client, error_frame, config_.max_payload_bytes, timeout);
-        if (!send_error.ok()) {
-            return send_error;
-        }
+        const auto rejection_error = send_rejection(error_frame);
+        if (!rejection_error.ok()) return rejection_error;
     }
     return {};
 }

@@ -78,6 +78,9 @@ common::EngineError EngineConfig::validate() const {
         max_chunk_bytes > max_payload_bytes - kChunkMetadataOverhead ||
         max_chunks_per_transfer == 0 || max_chunks_per_transfer > 1000000 ||
         max_transfer_sessions == 0 || max_transfer_sessions > 10000 ||
+        max_staged_files < max_transfer_sessions || max_staged_files > 1000000 ||
+        session_inactivity_timeout_ms == 0 || session_inactivity_timeout_ms > 30U * 24U * 60U * 60U * 1000U ||
+        max_invalid_requests_per_connection == 0 || max_invalid_requests_per_connection > 1024 ||
         max_chunks_per_transfer > 262144ULL / max_transfer_sessions || storage_root.empty()) {
         return {
             common::ErrorCode::InvalidConfiguration,

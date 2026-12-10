@@ -2,13 +2,19 @@
 #include "relay/storage/local_storage.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <new>
-#include <limits>
 #include <utility>
 
 namespace relay::transfer {
 namespace {
 common::EngineError error(common::ErrorCode code, std::string message) { return {code, std::move(message)}; }
+
+std::string normalized_digest(std::string value) {
+    for (auto& c : value) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return value;
+}
+
 bool same_digest(std::string_view left, std::string_view right) {
     if (left.size() != right.size()) return false;
     for (std::size_t i = 0; i < left.size(); ++i) {
@@ -17,45 +23,100 @@ bool same_digest(std::string_view left, std::string_view right) {
     }
     return true;
 }
+
+bool is_active(TransferState state) {
+    return state == TransferState::Created || state == TransferState::Receiving ||
+           state == TransferState::ReadyToFinalize;
+}
 }
 
 TransferSessionStore::TransferSessionStore(engine::EngineConfig config, storage::IStorage* storage)
     : config_(std::move(config)), storage_(storage) {}
 
+common::EngineError TransferSessionStore::cleanup_inactive_locked(
+    const std::chrono::steady_clock::time_point now) {
+    common::EngineError first_error;
+    const auto timeout = std::chrono::milliseconds{config_.session_inactivity_timeout_ms};
+    for (auto it = sessions_.begin(); it != sessions_.end();) {
+        auto& session = it->second;
+        if (is_active(session.state) && now - session.last_activity >= timeout) {
+            session.state = TransferState::Failed;
+            session.accepted_chunks.clear();
+        }
+        if (session.state != TransferState::Failed) {
+            ++it;
+            continue;
+        }
+
+        const auto remove_error = storage_ == nullptr ? common::EngineError{} :
+            storage_->remove_staging_file(session.transfer_id, session.file_id);
+        if (!remove_error.ok()) {
+            if (first_error.ok()) first_error = remove_error;
+            ++it;
+            continue;
+        }
+        total_expected_bytes_ -= session.file_size;
+        it = sessions_.erase(it);
+    }
+    return first_error;
+}
+
+common::EngineError TransferSessionStore::cleanup_inactive() {
+    std::lock_guard lock{mutex_};
+    return cleanup_inactive_locked(std::chrono::steady_clock::now());
+}
+
 common::EngineError TransferSessionStore::handle(const ApplicationMessage& request, ApplicationMessage& response) {
     std::lock_guard lock{mutex_};
     response = TransferError{};
+    const auto cleanup_error = cleanup_inactive_locked(std::chrono::steady_clock::now());
+
     if (const auto* begin = std::get_if<BeginTransfer>(&request)) {
         std::vector<std::byte> validation;
         auto valid = encode_application_message(request, config_, validation);
         if (!valid.ok()) return valid;
         const auto found = sessions_.find(begin->transfer_id);
         if (found != sessions_.end()) {
-            const auto& old = found->second;
+            auto& old = found->second;
+            if (old.state == TransferState::Failed && !cleanup_error.ok()) return cleanup_error;
+            const bool hashes_match = old.expected_sha256.has_value() == begin->expected_sha256.has_value() &&
+                (!old.expected_sha256 || same_digest(*old.expected_sha256, *begin->expected_sha256));
             if (old.file_id != begin->file_id || old.file_size != begin->file_size || old.chunk_size != begin->chunk_size ||
-                old.total_chunks != begin->total_chunks || old.expected_sha256 != begin->expected_sha256) {
+                old.total_chunks != begin->total_chunks || !hashes_match) {
                 return error(common::ErrorCode::Conflict, "transfer ID already exists with different metadata");
             }
+            if (is_active(old.state)) old.last_activity = std::chrono::steady_clock::now();
             response = BeginTransferAck{old.transfer_id, old.file_id, old.chunk_size, old.total_chunks, old.state};
             return {};
         }
-        if (sessions_.size() >= config_.max_transfer_sessions) return error(common::ErrorCode::ResourceExhausted, "maximum in-memory transfer sessions reached");
+        const auto active_count = static_cast<std::size_t>(std::count_if(
+            sessions_.begin(), sessions_.end(), [](const auto& pair) { return is_active(pair.second.state); }));
+        if (active_count >= config_.max_transfer_sessions)
+            return error(common::ErrorCode::ResourceExhausted, "maximum active transfer sessions reached");
+        if (sessions_.size() >= config_.max_staged_files)
+            return error(common::ErrorCode::ResourceExhausted, "maximum retained staging file count reached");
         if (total_expected_bytes_ > config_.max_total_staging_bytes ||
             begin->file_size > config_.max_total_staging_bytes - total_expected_bytes_)
             return error(common::ErrorCode::ResourceExhausted, "maximum aggregate staging size reached");
-        if (storage_ != nullptr) {
-            const auto create_error = storage_->create_staging_file(begin->transfer_id, begin->file_id, begin->file_size);
-            if (!create_error.ok()) return create_error;
-        }
+
         TransferSession session{begin->transfer_id, begin->file_id, begin->file_size, begin->total_chunks, begin->chunk_size,
-                                begin->expected_sha256, TransferState::Created, {}};
-        response = BeginTransferAck{session.transfer_id, session.file_id, session.chunk_size, session.total_chunks, session.state};
+                                begin->expected_sha256 ? std::optional<std::string>{normalized_digest(*begin->expected_sha256)} : std::nullopt,
+                                TransferState::Created, {}, std::chrono::steady_clock::now()};
         try {
-            sessions_.emplace(session.transfer_id, std::move(session));
+            const auto [inserted_at, inserted] = sessions_.emplace(session.transfer_id, std::move(session));
+            if (!inserted) return error(common::ErrorCode::Conflict, "transfer ID already exists");
+            if (storage_ != nullptr) {
+                const auto create_error = storage_->create_staging_file(begin->transfer_id, begin->file_id, begin->file_size);
+                if (!create_error.ok()) {
+                    sessions_.erase(inserted_at);
+                    return create_error;
+                }
+            }
         } catch (const std::bad_alloc&) {
             return error(common::ErrorCode::ResourceExhausted, "unable to allocate in-memory transfer session");
         }
         total_expected_bytes_ += begin->file_size;
+        response = BeginTransferAck{begin->transfer_id, begin->file_id, begin->chunk_size, begin->total_chunks, TransferState::Created};
         return {};
     }
 
@@ -89,11 +150,28 @@ common::EngineError TransferSessionStore::handle(const ApplicationMessage& reque
         const auto previous = session.accepted_chunks.find(chunk->chunk_index);
         if (previous != session.accepted_chunks.end()) {
             if (previous->second.offset == chunk->offset && previous->second.length == chunk->payload_length &&
-                previous->second.expected_sha256 == chunk->expected_sha256) {
+                same_digest(previous->second.expected_sha256, chunk->expected_sha256)) {
+                if (storage_ != nullptr) {
+                    std::vector<std::byte> stored;
+                    try { stored.resize(chunk->payload_length); }
+                    catch (const std::bad_alloc&) { return reject(common::ErrorCode::ResourceExhausted, "unable to allocate duplicate verification buffer"); }
+                    const auto read_error = storage_->read_at(chunk->transfer_id, chunk->file_id, chunk->offset, stored);
+                    if (!read_error.ok()) return reject(read_error.code, read_error.message);
+                    std::string stored_hash;
+                    const auto stored_hash_error = storage::sha256_bytes(stored, stored_hash);
+                    if (!stored_hash_error.ok()) return reject(stored_hash_error.code, stored_hash_error.message);
+                    if (!same_digest(stored_hash, previous->second.expected_sha256)) {
+                        session.state = TransferState::Failed;
+                        session.accepted_chunks.clear();
+                        return reject(common::ErrorCode::IntegrityError, "stored chunk bytes no longer match the accepted digest");
+                    }
+                }
+                session.last_activity = std::chrono::steady_clock::now();
                 response = ChunkAck{chunk->transfer_id, chunk->file_id, chunk->chunk_index, true, common::ErrorCode::None};
                 return {};
             }
             session.state = TransferState::Failed;
+            session.accepted_chunks.clear();
             return reject(common::ErrorCode::Conflict, "chunk retry conflicts with previously accepted metadata");
         }
         if (session.accepted_chunks.size() >= config_.max_chunks_per_transfer)
@@ -105,10 +183,12 @@ common::EngineError TransferSessionStore::handle(const ApplicationMessage& reque
             if (!sync_error.ok()) return reject(sync_error.code, sync_error.message);
         }
         try {
-            session.accepted_chunks.emplace(chunk->chunk_index, ChunkReceipt{chunk->offset, chunk->payload_length, chunk->expected_sha256});
+            session.accepted_chunks.emplace(chunk->chunk_index,
+                ChunkReceipt{chunk->offset, chunk->payload_length, normalized_digest(chunk->expected_sha256)});
         } catch (const std::bad_alloc&) {
             return reject(common::ErrorCode::ResourceExhausted, "unable to allocate chunk receipt");
         }
+        session.last_activity = std::chrono::steady_clock::now();
         session.state = session.accepted_chunks.size() == session.total_chunks ? TransferState::ReadyToFinalize : TransferState::Receiving;
         response = ChunkAck{chunk->transfer_id, chunk->file_id, chunk->chunk_index, true, common::ErrorCode::None};
         return {};
@@ -125,6 +205,7 @@ common::EngineError TransferSessionStore::handle(const ApplicationMessage& reque
             return {};
         }
         if (session.accepted_chunks.size() != session.total_chunks) {
+            session.last_activity = std::chrono::steady_clock::now();
             response = FinalizeTransferAck{session.transfer_id, session.file_id, false, session.total_chunks - session.accepted_chunks.size()};
             return error(common::ErrorCode::Conflict, "transfer has missing chunks");
         }
@@ -135,11 +216,31 @@ common::EngineError TransferSessionStore::handle(const ApplicationMessage& reque
             if (!hash_error.ok()) return hash_error;
             if (session.expected_sha256 && !same_digest(actual_file_hash, *session.expected_sha256)) {
                 session.state = TransferState::Failed;
+                session.accepted_chunks.clear();
                 return error(common::ErrorCode::IntegrityError, "whole-file SHA-256 does not match expected hash");
             }
         }
         session.state = TransferState::Finalized;
+        session.accepted_chunks.clear();
+        session.last_activity = std::chrono::steady_clock::now();
         response = FinalizeTransferAck{session.transfer_id, session.file_id, true, 0};
+        return {};
+    }
+
+    if (const auto* abort = std::get_if<AbortTransfer>(&request)) {
+        const auto found = sessions_.find(abort->transfer_id);
+        if (found == sessions_.end()) return error(common::ErrorCode::InvalidState, "transfer session does not exist");
+        auto& session = found->second;
+        if (session.file_id != abort->file_id) return error(common::ErrorCode::InvalidArgument, "file ID does not match transfer");
+        if (session.state == TransferState::Finalized) return error(common::ErrorCode::InvalidState, "finalized staging file cannot be aborted");
+        session.state = TransferState::Failed;
+        session.accepted_chunks.clear();
+        const auto remove_error = storage_ == nullptr ? common::EngineError{} :
+            storage_->remove_staging_file(session.transfer_id, session.file_id);
+        if (!remove_error.ok()) return remove_error;
+        total_expected_bytes_ -= session.file_size;
+        sessions_.erase(found);
+        response = AbortTransferAck{abort->transfer_id, abort->file_id, true};
         return {};
     }
     return error(common::ErrorCode::ProtocolError, "message is not a transfer request");

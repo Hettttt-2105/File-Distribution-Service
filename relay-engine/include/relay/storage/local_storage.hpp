@@ -22,6 +22,11 @@ public:
         std::span<const std::byte> data) override;
     [[nodiscard]] common::EngineError sync_file(
         const TransferId& transfer_id, const FileId& file_id) override;
+    [[nodiscard]] common::EngineError read_at(
+        const TransferId& transfer_id, const FileId& file_id, std::uint64_t offset,
+        std::span<std::byte> data) override;
+    [[nodiscard]] common::EngineError remove_staging_file(
+        const TransferId& transfer_id, const FileId& file_id) override;
     [[nodiscard]] common::EngineError sha256_file(
         const TransferId& transfer_id, const FileId& file_id, std::string& digest) override;
 

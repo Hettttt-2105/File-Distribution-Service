@@ -22,6 +22,8 @@ enum class Operation : std::uint8_t {
     FinalizeTransfer = 0x14,
     FinalizeTransferAck = 0x15,
     TransferError = 0x16,
+    AbortTransfer = 0x17,
+    AbortTransferAck = 0x18,
 };
 
 inline constexpr std::uint8_t kProtocolVersion = 0x01;

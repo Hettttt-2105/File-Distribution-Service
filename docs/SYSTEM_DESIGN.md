@@ -98,7 +98,7 @@ Relay follows a **modular monolith + dedicated C++ transfer-engine service** dep
 
 ### 3.3 Development Environment (Windows Host + Portable Engine Interfaces)
 
-The original Computer Networks prototypes remain POSIX-specific and are unchanged. The new `relay-engine` TCP transport isolates Winsock2 and POSIX socket operations behind a platform-neutral C++ interface. Phase 4.3 adds the bounded application-level chunk protocol and session model; Phase 4.4 adds staging files, positioned writes, and OpenSSL SHA-256 verification. These phases have been built and tested on native Windows with MSYS2 UCRT64 GCC 16.2.0, CMake, Ninja, and OpenSSL; Docker and WSL2 were not required. The Linux implementation is retained in source but has not yet been verified by a Linux build.
+The original Computer Networks prototypes remain POSIX-specific and are unchanged. The new `relay-engine` TCP transport isolates Winsock2 and POSIX socket operations behind a platform-neutral C++ interface. Phase 4.3 adds the bounded application-level chunk protocol and session model; Phase 4.4 adds staging files and SHA-256; Phase 4.4.1 adds duplicate stored-range verification and coordinated abort/expiry lifecycle. Earlier phases built on native Windows with MSYS2 UCRT64, but the current Phase 4.4.1 source has not yet been verified by a successful build in this environment. The Linux implementation remains unverified.
 
 The broader deployment topology in this document still describes Linux/container deployment and a private Unix Domain Socket as the preferred internal production transport. The current engine is synchronous and unauthenticated, with loopback TCP, in-memory sessions, and local staging files. It does not replace the future UDS/authenticated transport decision and must not receive backend requests before authentication is implemented.
 
@@ -645,7 +645,7 @@ erDiagram
 
 ## 9. C++ Transfer Engine Design (Redesigned)
 
-**Implementation status:** Phase 4.3 provides framed application messages and validates chunk/session state in memory. Phase 4.4 implements staging-file creation, safe positioned chunk writes, chunk SHA-256 verification, and whole-file hashing at finalization. Durable session checkpoints, restart recovery, and publication of finalized files remain planned.
+**Implementation status:** Phase 4.3 provides framed application messages and validates chunk/session state in memory. Phase 4.4 implements staging-file creation, safe positioned chunk writes, chunk SHA-256 verification, and whole-file hashing at finalization. Phase 4.4.1 adds duplicate range reads, abort, inactivity expiry, failed-session removal, storage accounting, and invalid-request limits. Durable session checkpoints, restart recovery, and publication of finalized files remain planned.
 
 - **Deployment Choice:** Separate long-lived C++17/20 daemon (`relay-engine`) inside its own Docker container sharing a mounted `/data/relay_storage` volume and a Unix Domain Socket (`/var/run/relay/engine.sock`, fallback `127.0.0.1` TCP) with Node.js. Provides crash isolation, bounded native memory, and clean socket engineering without N-API V8 coupling.
 - **Responsibilities of `relay-engine`:**
@@ -662,7 +662,7 @@ erDiagram
 
 ### 10.1 Wire Framing & Trust Boundary
 
-**Implemented transport and staging transfer protocol — Phases 4.2–4.4:** `relay-engine` implements the 14-byte loopback TCP frame below, version `0x01`, with a 1 MiB default maximum payload. The server binds only to IPv4 loopback, uses Winsock2 on Windows and POSIX sockets on Linux behind a platform-neutral API, has finite connection and whole-frame I/O deadlines, and processes one client at a time. Existing transport opcodes remain `0x01 PING`, `0x02 PONG`, `0x03 ERROR`, and `0x04 SHUTDOWN`. Phase 4.3 adds application opcodes `0x10`–`0x16`; Phase 4.4 creates staging files, writes chunks at validated offsets, and calculates/verifies SHA-256. Session metadata remains in memory and is not crash-recoverable; staged bytes are not published or cleaned up yet. The protocol remains unauthenticated and must not receive backend requests until authentication and authorization are implemented.
+**Implemented transport and staging transfer protocol — Phases 4.2–4.4.1:** `relay-engine` implements the 14-byte loopback TCP frame below, version `0x01`, with a 1 MiB default maximum payload. The server binds only to IPv4 loopback, uses Winsock2 on Windows and POSIX sockets on Linux behind a platform-neutral API, has finite connection and whole-frame I/O deadlines, and processes one client at a time. Existing transport opcodes remain `0x01 PING`, `0x02 PONG`, `0x03 ERROR`, and `0x04 SHUTDOWN`. Transfer operations include `0x10`–`0x18`; storage reads verify duplicate ranges, and abort/expiry cleanup is coordinated with writes and finalization. Session metadata remains in memory and is not crash-recoverable; finalized bytes remain staged and are not published. The protocol remains unauthenticated and must not receive backend requests until authentication and authorization are implemented.
 
 The 14-byte frame remains the shared transport envelope; application payload serialization is separately defined and length-prefixed. Any incompatible envelope change requires an explicit protocol version plan.
 
@@ -685,7 +685,7 @@ The implemented codec validates magic, version, opcode, and maximum payload leng
 
 ### 10.2 Operation Codes (Phased Rollout)
 
-**Implemented application operations — Phase 4.3:**
+**Implemented application operations — Phases 4.3–4.4.1:**
 
 | Opcode | Message | Current behavior |
 |---:|---|---|
@@ -696,8 +696,14 @@ The implemented codec validates magic, version, opcode, and maximum payload leng
 | `0x14` | `FINALIZE_TRANSFER` | Requires all chunk receipts, hashes the complete staging file, compares the optional expected whole-file hash, then changes in-memory state to finalized. |
 | `0x15` | `FINALIZE_TRANSFER_ACK` | Returns completion and missing-chunk count. |
 | `0x16` | `TRANSFER_ERROR` | Returns an application error code and length-prefixed message. |
+| `0x17` | `ABORT_TRANSFER` | Aborts a non-finalized session and removes its staging file. |
+| `0x18` | `ABORT_TRANSFER_ACK` | Confirms that the staging file was removed. |
 
-Transport opcodes `0x01`–`0x04` remain unchanged. Application integer fields are Big Endian; strings and binary chunk data carry explicit lengths. Chunk indexes are zero-based and offsets equal `index * chunk_size`; the last chunk may be shorter. Duplicate chunks are rehashed and idempotent only when offset, size, expected hash, and actual content digest match; accepted retries do not rewrite the range. A chunk receipt is recorded only after the positioned write and file sync succeed. Whole-file SHA-256 is always calculated at finalization and compared when the optional expected digest was provided. Finalization leaves the `.part` file in staging and is not durable because session metadata is memory-only. Authentication and authorization are required before backend requests are permitted.
+Transport opcodes `0x01`–`0x04` remain unchanged. Application integer fields are Big Endian; strings and binary chunk data carry explicit lengths. Chunk indexes are zero-based and offsets equal `index * chunk_size`; the last chunk may be shorter. Duplicate chunks are acknowledged only after hashing the retry payload and the stored range against the accepted digest; digest hex casing is normalized. A chunk receipt is recorded only after the positioned write and file sync succeed. Whole-file SHA-256 is calculated at finalization and compared when the optional expected digest was provided. Finalization leaves the `.part` file in staging and is not durable because session metadata is memory-only.
+
+The in-memory store separately limits active sessions and retained staging files. Inactive sessions expire after the configured inactivity timeout; failed and expired staging files are removed before their byte accounting is released. If removal fails, the failed session and byte charge remain for retry. Finalized files are preserved by expiry and abort and remain in aggregate staging accounting. Server cleanup is serialized with chunk writes and finalization by the session-store mutex. Invalid application requests, invalid PING payloads, and unsupported request opcodes share a per-connection consecutive error limit; valid requests reset it, while malformed transport frames close immediately.
+
+On Windows, LocalStorage applies a protected DACL to the dedicated storage root and its staging directories, granting access to the engine identity and SYSTEM. This protects against other user identities, but the path-based Windows implementation does not eliminate parent-directory replacement races against same-account processes or administrators. Use a dedicated root beneath a private parent; no undocumented native NT APIs are used. Authentication and authorization are required before backend requests are permitted.
 
 ---
 

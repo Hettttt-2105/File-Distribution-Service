@@ -45,7 +45,7 @@ relay_enable_warnings(relay_engine_core)
 
 target_link_libraries(relay_engine_core PUBLIC OpenSSL::Crypto)
 if(WIN32)
-    target_link_libraries(relay_engine_core PUBLIC ws2_32)
+    target_link_libraries(relay_engine_core PUBLIC ws2_32 advapi32)
 endif()
 
 add_executable(relay-engine src/main.cpp)

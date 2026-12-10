@@ -29,10 +29,12 @@ struct ChunkData { std::string transfer_id, file_id; std::uint64_t chunk_index{}
 struct ChunkAck { std::string transfer_id, file_id; std::uint64_t chunk_index{}; bool accepted{}; common::ErrorCode error_code{common::ErrorCode::None}; };
 struct FinalizeTransfer { std::string transfer_id, file_id; };
 struct FinalizeTransferAck { std::string transfer_id, file_id; bool finalized{}; std::uint64_t missing_chunk_count{}; };
+struct AbortTransfer { std::string transfer_id, file_id; };
+struct AbortTransferAck { std::string transfer_id, file_id; bool removed{}; };
 struct TransferError { common::ErrorCode error_code{common::ErrorCode::ProtocolError}; std::string message; };
 
 using ApplicationMessage = std::variant<BeginTransfer, BeginTransferAck, ChunkData, ChunkAck,
-                                        FinalizeTransfer, FinalizeTransferAck, TransferError>;
+                                        FinalizeTransfer, FinalizeTransferAck, AbortTransfer, AbortTransferAck, TransferError>;
 
 [[nodiscard]] transport::Operation opcode_for(const ApplicationMessage& message) noexcept;
 [[nodiscard]] common::EngineError encode_application_message(

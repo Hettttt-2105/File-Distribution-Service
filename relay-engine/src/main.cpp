@@ -29,7 +29,9 @@ void print_usage(const char* executable) {
               << " [--version | --server | --client [--shutdown]]"
                  " [--host 127.0.0.1] [--port N] [--worker-threads N]"
                  " [--max-frame-bytes N] [--max-payload-bytes N]"
-                 " [--connection-timeout-ms N] [--io-timeout-ms N] [--storage-root PATH]\n";
+                 " [--connection-timeout-ms N] [--io-timeout-ms N]"
+                 " [--session-inactivity-timeout-ms N] [--max-staged-files N]"
+                 " [--max-invalid-requests N] [--storage-root PATH]\n";
 }
 
 } // namespace
@@ -67,7 +69,8 @@ int main(const int argc, char* argv[]) {
         if ((argument == "--host" || argument == "--storage-root" || argument == "--port" ||
              argument == "--worker-threads" || argument == "--max-frame-bytes" ||
              argument == "--max-payload-bytes" || argument == "--connection-timeout-ms" ||
-             argument == "--io-timeout-ms") && index + 1 < argc) {
+             argument == "--io-timeout-ms" || argument == "--session-inactivity-timeout-ms" ||
+             argument == "--max-staged-files" || argument == "--max-invalid-requests") && index + 1 < argc) {
             const std::string_view value{argv[index + 1]};
             if (argument == "--host") {
                 config.host = value;
@@ -104,6 +107,16 @@ int main(const int argc, char* argv[]) {
                     return 2;
                 }
                 config.io_timeout_ms = static_cast<std::uint32_t>(parsed);
+            } else if (argument == "--session-inactivity-timeout-ms") {
+                if (parsed > UINT32_MAX) {
+                    std::cerr << "Invalid configuration: session inactivity timeout is too large\n";
+                    return 2;
+                }
+                config.session_inactivity_timeout_ms = static_cast<std::uint32_t>(parsed);
+            } else if (argument == "--max-staged-files") {
+                config.max_staged_files = parsed;
+            } else if (argument == "--max-invalid-requests") {
+                config.max_invalid_requests_per_connection = parsed;
             } else {
                 if (parsed > UINT16_MAX) {
                     std::cerr << "Invalid configuration: port must be between 0 and 65535\n";

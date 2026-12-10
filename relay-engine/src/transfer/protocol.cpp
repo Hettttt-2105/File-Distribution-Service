@@ -118,6 +118,8 @@ transport::Operation opcode_for(const ApplicationMessage& message) noexcept {
         if constexpr (std::is_same_v<T, ChunkAck>) return transport::Operation::ChunkAck;
         if constexpr (std::is_same_v<T, FinalizeTransfer>) return transport::Operation::FinalizeTransfer;
         if constexpr (std::is_same_v<T, FinalizeTransferAck>) return transport::Operation::FinalizeTransferAck;
+        if constexpr (std::is_same_v<T, AbortTransfer>) return transport::Operation::AbortTransfer;
+        if constexpr (std::is_same_v<T, AbortTransferAck>) return transport::Operation::AbortTransferAck;
         return transport::Operation::TransferError;
     }, message);
 }
@@ -148,12 +150,15 @@ common::EngineError encode_application_message(const ApplicationMessage& message
             auto ids = require_ids(value.transfer_id, value.file_id); if (!ids.ok()) return ids;
             if ((value.accepted && value.error_code != common::ErrorCode::None) || (!value.accepted && !valid_error(value.error_code))) return invalid("invalid chunk acknowledgement status");
             out.string(value.transfer_id); out.string(value.file_id); out.u64(value.chunk_index); out.u8(value.accepted ? 1 : 0); out.u16(static_cast<std::uint16_t>(value.error_code));
-        } else if constexpr (std::is_same_v<T, FinalizeTransfer> || std::is_same_v<T, FinalizeTransferAck>) {
+        } else if constexpr (std::is_same_v<T, FinalizeTransfer> || std::is_same_v<T, FinalizeTransferAck> ||
+                             std::is_same_v<T, AbortTransfer> || std::is_same_v<T, AbortTransferAck>) {
             auto ids = require_ids(value.transfer_id, value.file_id); if (!ids.ok()) return ids;
             out.string(value.transfer_id); out.string(value.file_id);
             if constexpr (std::is_same_v<T, FinalizeTransferAck>) {
                 if ((value.finalized && value.missing_chunk_count != 0) || (!value.finalized && value.missing_chunk_count == 0)) return invalid("invalid finalization acknowledgement fields");
                 out.u8(value.finalized ? 1 : 0); out.u64(value.missing_chunk_count);
+            } else if constexpr (std::is_same_v<T, AbortTransferAck>) {
+                out.u8(value.removed ? 1 : 0);
             }
         } else {
             if (!valid_error(value.error_code) || value.message.size() > std::numeric_limits<std::uint16_t>::max() || !valid_utf8(value.message)) return invalid("invalid transfer error");
@@ -215,6 +220,14 @@ common::EngineError decode_application_message(transport::Operation opcode, std:
         if (!ids() || !in.u8(final) || final > 1 || !in.u64(v.missing_chunk_count)) return invalid("truncated or malformed FINALIZE_TRANSFER_ACK");
         if ((final != 0 && v.missing_chunk_count != 0) || (final == 0 && v.missing_chunk_count == 0)) return invalid("invalid FINALIZE_TRANSFER_ACK status");
         v.transfer_id=transfer; v.file_id=file; v.finalized=final != 0; decoded_message=std::move(v); break;
+    }
+    case transport::Operation::AbortTransfer: {
+        AbortTransfer v; if (!ids()) return invalid("truncated ABORT_TRANSFER"); v.transfer_id=transfer; v.file_id=file; decoded_message=std::move(v); break;
+    }
+    case transport::Operation::AbortTransferAck: {
+        AbortTransferAck v; std::uint8_t removed{};
+        if (!ids() || !in.u8(removed) || removed > 1) return invalid("truncated or malformed ABORT_TRANSFER_ACK");
+        v.transfer_id=transfer; v.file_id=file; v.removed=removed != 0; decoded_message=std::move(v); break;
     }
     case transport::Operation::TransferError: {
         TransferError v; std::uint16_t code{}; if (!in.u16(code) || !in.string(v.message, std::numeric_limits<std::uint16_t>::max()) || !valid_error(static_cast<common::ErrorCode>(code)) || !valid_utf8(v.message)) return invalid("truncated or malformed TRANSFER_ERROR"); v.error_code=static_cast<common::ErrorCode>(code); decoded_message=std::move(v); break;

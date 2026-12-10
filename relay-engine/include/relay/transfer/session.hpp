@@ -4,6 +4,7 @@
 #include "relay/storage/storage.hpp"
 
 #include <cstdint>
+#include <chrono>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -21,14 +22,17 @@ struct TransferSession {
     std::optional<std::string> expected_sha256;
     TransferState state{TransferState::Created};
     std::unordered_map<std::uint64_t, ChunkReceipt> accepted_chunks;
+    std::chrono::steady_clock::time_point last_activity{std::chrono::steady_clock::now()};
 };
 
 class TransferSessionStore {
 public:
     explicit TransferSessionStore(engine::EngineConfig config = {}, storage::IStorage* storage = nullptr);
     [[nodiscard]] common::EngineError handle(const ApplicationMessage& request, ApplicationMessage& response);
+    [[nodiscard]] common::EngineError cleanup_inactive();
     [[nodiscard]] std::optional<TransferState> state(std::string_view transfer_id) const;
 private:
+    [[nodiscard]] common::EngineError cleanup_inactive_locked(std::chrono::steady_clock::time_point now);
     engine::EngineConfig config_;
     storage::IStorage* storage_{};
     mutable std::mutex mutex_;

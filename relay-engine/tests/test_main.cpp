@@ -13,17 +13,26 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cctype>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
 #include <filesystem>
-#include <fstream>
-#include <iterator>
 #include <limits>
+#include <mutex>
 #include <span>
 #include <string>
 #include <thread>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <aclapi.h>
+#endif
 
 namespace {
 
@@ -67,15 +76,41 @@ public:
     explicit CountingStorage(std::filesystem::path root) : inner_(std::move(root)) {}
     relay::common::EngineError create_staging_file(const relay::storage::TransferId& transfer,
         const relay::storage::FileId& file, std::uint64_t size) override {
+        if (fail_create) return {relay::common::ErrorCode::StorageError, "injected create failure"};
         return inner_.create_staging_file(transfer, file, size);
     }
     relay::common::EngineError write_at(const relay::storage::TransferId& transfer,
         const relay::storage::FileId& file, std::uint64_t offset, std::span<const std::byte> bytes) override {
+        {
+            std::unique_lock lock{block_mutex};
+            if (block_write) {
+                write_entered = true;
+                block_cv.notify_all();
+                block_cv.wait(lock, [&] { return release_write; });
+            }
+        }
         ++write_count;
         return inner_.write_at(transfer, file, offset, bytes);
     }
     relay::common::EngineError sync_file(const relay::storage::TransferId& transfer,
         const relay::storage::FileId& file) override { return inner_.sync_file(transfer, file); }
+    relay::common::EngineError read_at(const relay::storage::TransferId& transfer,
+        const relay::storage::FileId& file, std::uint64_t offset, std::span<std::byte> bytes) override {
+        if (corrupt_before_read) {
+            corrupt_before_read = false;
+            const std::array<std::byte, 1> replacement{std::byte{'X'}};
+            const auto write = inner_.write_at(transfer, file, offset, replacement);
+            if (!write.ok()) return write;
+            const auto sync = inner_.sync_file(transfer, file);
+            if (!sync.ok()) return sync;
+        }
+        return inner_.read_at(transfer, file, offset, bytes);
+    }
+    relay::common::EngineError remove_staging_file(const relay::storage::TransferId& transfer,
+        const relay::storage::FileId& file) override {
+        if (fail_remove) return {relay::common::ErrorCode::StorageError, "injected remove failure"};
+        return inner_.remove_staging_file(transfer, file);
+    }
     relay::common::EngineError sha256_file(const relay::storage::TransferId& transfer,
         const relay::storage::FileId& file, std::string& digest) override {
         return inner_.sha256_file(transfer, file, digest);
@@ -84,6 +119,14 @@ public:
         return inner_.staging_path(transfer, file);
     }
     std::size_t write_count{0};
+    bool fail_create{false};
+    bool corrupt_before_read{false};
+    bool fail_remove{false};
+    std::mutex block_mutex;
+    std::condition_variable block_cv;
+    bool block_write{false};
+    bool write_entered{false};
+    bool release_write{false};
 private:
     relay::storage::LocalStorage inner_;
 };
@@ -93,11 +136,6 @@ std::vector<std::byte> bytes_from(std::string_view text) {
     return {bytes.begin(), bytes.end()};
 }
 
-std::string read_file(const std::filesystem::path& path) {
-    std::ifstream input(path, std::ios::binary);
-    return {std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
-}
-
 void test_config_defaults() {
     const relay::engine::EngineConfig config;
     check(config.worker_threads == 4, "default worker count is four");
@@ -105,6 +143,8 @@ void test_config_defaults() {
     check(config.max_transfer_sessions == 8, "default in-memory session cap is eight");
     check(config.max_total_staging_bytes == 10ULL * 1024ULL * 1024ULL * 1024ULL,
           "default aggregate staging limit is 10 GiB");
+    check(config.max_staged_files == 4096 && config.session_inactivity_timeout_ms > 0,
+          "staged-file count and inactivity limits have bounded defaults");
     check(config.validate().ok(), "default configuration validates");
 }
 
@@ -134,6 +174,10 @@ void test_invalid_config() {
     config.max_total_staging_bytes = config.max_file_bytes - 1;
     check(config.validate().code == relay::common::ErrorCode::InvalidConfiguration,
           "aggregate staging limit cannot be smaller than the per-file maximum");
+    config = relay::engine::EngineConfig{};
+    config.session_inactivity_timeout_ms = 0;
+    check(config.validate().code == relay::common::ErrorCode::InvalidConfiguration,
+          "zero inactivity timeout is rejected");
     config = relay::engine::EngineConfig{};
     config.max_transfer_sessions = 64;
     check(config.validate().code == relay::common::ErrorCode::InvalidConfiguration,
@@ -268,6 +312,8 @@ void test_application_serialization() {
         ChunkAck{kTransferId, kFileId, 1, false, relay::common::ErrorCode::Conflict},
         FinalizeTransfer{kTransferId, kFileId},
         FinalizeTransferAck{kTransferId, kFileId, false, 1},
+        AbortTransfer{kTransferId, kFileId},
+        AbortTransferAck{kTransferId, kFileId, true},
         TransferError{relay::common::ErrorCode::ProtocolError, "bad message"},
         TransferError{relay::common::ErrorCode::ProtocolError, ""},
         ChunkData{kTransferId, kFileId, 0, 0,
@@ -444,9 +490,123 @@ void test_storage_engine() {
     std::string whole_hash;
     check(relay::storage::sha256_bytes(whole_bytes, whole_hash).ok(), "whole-file SHA-256 is calculated");
     BeginTransfer begin{kTransferId, kFileId, content.size(), 4, 3, whole_hash};
-    check(store.handle(begin, response).ok(), "storage-backed transfer creates a staging file");
-    check(std::filesystem::file_size(storage.staging_path(kTransferId, kFileId)) == content.size(),
-          "staging file is created at the declared size");
+    auto uppercase_begin = begin;
+    std::transform(uppercase_begin.expected_sha256->begin(), uppercase_begin.expected_sha256->end(),
+                   uppercase_begin.expected_sha256->begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    const auto begin_result = store.handle(uppercase_begin, response);
+    check(begin_result.ok(), "storage-backed transfer creates a staging file");
+    report_error("storage-backed BEGIN failed", begin_result);
+    relay::common::EngineError duplicate_begin_result;
+    if (begin_result.ok()) {
+        duplicate_begin_result = store.handle(begin, response);
+        check(duplicate_begin_result.ok(), "duplicate BEGIN metadata compares uppercase initial and lowercase retry SHA-256 without case sensitivity");
+        report_error("duplicate BEGIN failed", duplicate_begin_result);
+        std::error_code staging_stat_error;
+        const auto staging_file = storage.staging_path(kTransferId, kFileId);
+        const auto staged_size = std::filesystem::file_size(staging_file, staging_stat_error);
+        check(!staging_stat_error && staged_size == content.size(),
+              "staging file is created at the declared size (" + staging_file.string() +
+                  (staging_stat_error ? "; " + staging_stat_error.message() : std::string{}) + ")");
+    } else {
+        std::cerr << "DETAIL: skipped duplicate BEGIN and file-size checks because initial storage-backed BEGIN failed\n";
+    }
+#ifdef _WIN32
+    PSECURITY_DESCRIPTOR root_descriptor = nullptr;
+    PACL root_dacl = nullptr;
+    const DWORD acl_status = GetNamedSecurityInfoW(
+        const_cast<LPWSTR>(temporary.path().c_str()), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+        nullptr, nullptr, &root_dacl, nullptr, &root_descriptor);
+    SECURITY_DESCRIPTOR_CONTROL acl_control{};
+    DWORD acl_revision = 0;
+    const bool protected_acl = acl_status == ERROR_SUCCESS && root_dacl != nullptr && root_dacl->AceCount == 2 &&
+        GetSecurityDescriptorControl(root_descriptor, &acl_control, &acl_revision) &&
+        (acl_control & SE_DACL_PROTECTED) != 0;
+    check(protected_acl, "Windows storage root receives a protected private DACL");
+
+    HANDLE process_token = INVALID_HANDLE_VALUE;
+    DWORD token_size = 0;
+    (void)OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &process_token);
+    (void)GetTokenInformation(process_token, TokenUser, nullptr, 0, &token_size);
+    std::vector<std::byte> token_data(token_size);
+    const bool token_ok = process_token != INVALID_HANDLE_VALUE && token_size != 0 &&
+        GetTokenInformation(process_token, TokenUser, token_data.data(), token_size, &token_size);
+    if (process_token != INVALID_HANDLE_VALUE) CloseHandle(process_token);
+    const PSID engine_sid = token_ok ? reinterpret_cast<TOKEN_USER*>(token_data.data())->User.Sid : nullptr;
+    SID_IDENTIFIER_AUTHORITY nt_authority = SECURITY_NT_AUTHORITY;
+    PSID system_sid = nullptr;
+    const bool system_sid_ok = AllocateAndInitializeSid(
+        &nt_authority, 1, SECURITY_LOCAL_SYSTEM_RID, 0, 0, 0, 0, 0, 0, 0, &system_sid) != FALSE;
+    const auto has_allow_mask = [](PACL acl, PSID sid, const DWORD required_mask) {
+        if (acl == nullptr || sid == nullptr) return false;
+        for (DWORD index = 0; index < acl->AceCount; ++index) {
+            void* raw_ace = nullptr;
+            if (!GetAce(acl, index, &raw_ace) || raw_ace == nullptr) continue;
+            const auto* header = static_cast<const ACE_HEADER*>(raw_ace);
+            if (header->AceType != ACCESS_ALLOWED_ACE_TYPE) continue;
+            const auto* ace = static_cast<const ACCESS_ALLOWED_ACE*>(raw_ace);
+            if ((ace->Mask & required_mask) == required_mask && EqualSid(const_cast<DWORD*>(&ace->SidStart), sid))
+                return true;
+        }
+        return false;
+    };
+    const auto path_has_allow_mask = [&has_allow_mask](const std::filesystem::path& path, PSID sid, DWORD mask) {
+        PSECURITY_DESCRIPTOR descriptor = nullptr;
+        PACL dacl = nullptr;
+        const DWORD status = GetNamedSecurityInfoW(
+            const_cast<LPWSTR>(path.c_str()), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+            nullptr, nullptr, &dacl, nullptr, &descriptor);
+        const bool allowed = status == ERROR_SUCCESS && has_allow_mask(dacl, sid, mask);
+        if (descriptor != nullptr) LocalFree(descriptor);
+        return allowed;
+    };
+    const auto path_has_protected_dacl = [](const std::filesystem::path& path) {
+        PSECURITY_DESCRIPTOR descriptor = nullptr;
+        PACL dacl = nullptr;
+        const DWORD status = GetNamedSecurityInfoW(
+            const_cast<LPWSTR>(path.c_str()), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+            nullptr, nullptr, &dacl, nullptr, &descriptor);
+        (void)dacl;
+        SECURITY_DESCRIPTOR_CONTROL control{};
+        DWORD revision = 0;
+        const bool protected_dacl = status == ERROR_SUCCESS && descriptor != nullptr &&
+            GetSecurityDescriptorControl(descriptor, &control, &revision) &&
+            (control & SE_DACL_PROTECTED) != 0;
+        if (descriptor != nullptr) LocalFree(descriptor);
+        return protected_dacl;
+    };
+    const bool root_can_create_transfer = acl_status == ERROR_SUCCESS &&
+        has_allow_mask(root_dacl, engine_sid, FILE_ADD_SUBDIRECTORY);
+    check(root_can_create_transfer, "Windows protected root DACL grants the engine SID permission to create transfer directories");
+
+    const auto staging_directory = storage.staging_path(kTransferId, kFileId).parent_path().parent_path();
+    check(path_has_protected_dacl(staging_directory),
+          "Windows staging directory DACL is protected from parent inheritance");
+    check(path_has_allow_mask(staging_directory, engine_sid, FILE_ADD_SUBDIRECTORY) && system_sid_ok &&
+              path_has_allow_mask(staging_directory, system_sid, FILE_ADD_SUBDIRECTORY),
+          "Windows protected staging DACL grants engine and SYSTEM permission to create transfer directories");
+
+    PSECURITY_DESCRIPTOR transfer_descriptor = nullptr;
+    PACL transfer_dacl = nullptr;
+    const auto transfer_directory = storage.staging_path(kTransferId, kFileId).parent_path();
+    const DWORD transfer_acl_status = GetNamedSecurityInfoW(
+        const_cast<LPWSTR>(transfer_directory.c_str()), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+        nullptr, nullptr, &transfer_dacl, nullptr, &transfer_descriptor);
+    const bool transfer_can_create_file = transfer_acl_status == ERROR_SUCCESS &&
+        has_allow_mask(transfer_dacl, engine_sid, FILE_ADD_FILE) && system_sid_ok &&
+        has_allow_mask(transfer_dacl, system_sid, FILE_ADD_FILE);
+    std::error_code transfer_directory_error;
+    const bool transfer_directory_exists = std::filesystem::exists(transfer_directory, transfer_directory_error);
+    if (transfer_directory_exists && !transfer_directory_error) {
+        check(path_has_protected_dacl(transfer_directory),
+              "Windows transfer directory DACL is protected from parent inheritance");
+        check(transfer_can_create_file, "Windows protected transfer DACL grants engine and SYSTEM file-creation access");
+    } else
+        std::cerr << "DETAIL: transfer directory was not created; its file-creation DACL could not be inspected\n";
+    if (transfer_descriptor != nullptr) LocalFree(transfer_descriptor);
+    if (system_sid != nullptr) FreeSid(system_sid);
+    if (root_descriptor != nullptr) LocalFree(root_descriptor);
+#endif
+    if (!begin_result.ok() || !duplicate_begin_result.ok()) return;
 
     const auto make_file_chunk = [&](std::uint64_t index, std::uint64_t offset, std::size_t length) {
         auto bytes = std::span<const std::byte>{whole_bytes}.subspan(static_cast<std::size_t>(offset), length);
@@ -463,10 +623,19 @@ void test_storage_engine() {
           "hash failure neither accepts nor writes a chunk");
 
     auto middle = make_file_chunk(1, 4, 4);
-    check(store.handle(middle, response).ok(), "out-of-order middle chunk writes at its offset");
+    auto upper_case_retry = middle;
+    std::transform(upper_case_retry.expected_sha256.begin(), upper_case_retry.expected_sha256.end(),
+                   upper_case_retry.expected_sha256.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    check(store.handle(upper_case_retry, response).ok(), "uppercase chunk digest is accepted and normalized in its receipt");
+    std::vector<std::byte> middle_readback(4);
+    check(storage.read_at(kTransferId, kFileId, 4, middle_readback).ok() && middle_readback == middle.payload,
+          "positioned read returns exactly the requested stored range");
     const auto writes_after_middle = storage.write_count;
     check(store.handle(middle, response).ok() && storage.write_count == writes_after_middle,
-          "identical chunk retry is acknowledged without a duplicate disk write");
+          "lowercase duplicate chunk digest matches an uppercase receipt without rewriting disk data");
+    check(store.handle(upper_case_retry, response).ok() && std::get<ChunkAck>(response).accepted &&
+              storage.write_count == writes_after_middle,
+          "uppercase duplicate digest remains idempotent after lowercase retry");
     auto conflicting_content = middle;
     conflicting_content.payload[0] = std::byte{'x'};
     check(store.handle(conflicting_content, response).code == relay::common::ErrorCode::IntegrityError,
@@ -476,7 +645,8 @@ void test_storage_engine() {
     check(store.handle(make_file_chunk(2, 8, 1), response).ok(), "short final chunk writes at its offset");
     check(store.handle(FinalizeTransfer{kTransferId, kFileId}, response).ok(),
           "whole-file SHA-256 verifies before finalization");
-    check(read_file(storage.staging_path(kTransferId, kFileId)) == content,
+    std::vector<std::byte> assembled(whole_bytes.size());
+    check(storage.read_at(kTransferId, kFileId, 0, assembled).ok() && assembled == whole_bytes,
           "positioned writes reconstruct the exact file contents");
 
     const std::string bad_whole_transfer = "123e4567-e89b-12d3-a456-426614174020";
@@ -491,6 +661,24 @@ void test_storage_engine() {
     check(store.handle(FinalizeTransfer{bad_whole_transfer, bad_whole_file}, response).code == relay::common::ErrorCode::IntegrityError &&
               store.state(bad_whole_transfer) == TransferState::Failed,
           "whole-file digest mismatch fails finalization and marks the session FAILED");
+    check(store.cleanup_inactive().ok() && !std::filesystem::exists(storage.staging_path(bad_whole_transfer, bad_whole_file)),
+          "failed finalization cleanup removes its staging file before releasing accounting");
+
+    const std::string corrupted_transfer = "123e4567-e89b-12d3-a456-426614174022";
+    const std::string corrupted_file = "123e4567-e89b-12d3-a456-426614174023";
+    BeginTransfer corrupted_begin{corrupted_transfer, corrupted_file, 4, 4, 1, std::nullopt};
+    check(store.handle(corrupted_begin, response).ok(), "stored-byte corruption transfer begins");
+    auto corrupted_bytes = bytes_from("safe");
+    std::string corrupted_digest;
+    check(relay::storage::sha256_bytes(corrupted_bytes, corrupted_digest).ok(), "stored-byte test digest is calculated");
+    ChunkData corrupted_chunk{corrupted_transfer, corrupted_file, 0, 0, 4, corrupted_digest, corrupted_bytes};
+    check(store.handle(corrupted_chunk, response).ok(), "stored-byte test chunk is initially accepted");
+    storage.corrupt_before_read = true;
+    check(store.handle(corrupted_chunk, response).code == relay::common::ErrorCode::IntegrityError &&
+              store.state(corrupted_transfer) == TransferState::Failed,
+          "duplicate retry reads and detects changed staged bytes, then fails the session");
+    check(store.cleanup_inactive().ok() && !std::filesystem::exists(storage.staging_path(corrupted_transfer, corrupted_file)),
+          "failed corrupted session cleanup removes its staging file");
 
     const auto range_error = storage.write_at(kTransferId, kFileId, std::numeric_limits<std::uint64_t>::max(), whole_bytes);
     check(range_error.code == relay::common::ErrorCode::InvalidArgument,
@@ -511,6 +699,183 @@ void test_storage_engine() {
         check(std::filesystem::is_empty(outside.path()), "rejected symlink leaves outside directory untouched");
     }
 #endif
+}
+
+void test_session_lifecycle() {
+    using namespace relay::transfer;
+    TempDirectory temporary;
+    auto config = relay::engine::EngineConfig{};
+    config.storage_root = temporary.path().string();
+    config.max_transfer_sessions = 1;
+    config.max_staged_files = 8;
+    config.max_file_bytes = 8;
+    config.max_total_staging_bytes = 8;
+    config.session_inactivity_timeout_ms = 60000;
+    CountingStorage storage{temporary.path()};
+    TransferSessionStore store{config, &storage};
+    ApplicationMessage response;
+    const std::string abort_id = "123e4567-e89b-12d3-a456-426614174040";
+    const std::string abort_file = "123e4567-e89b-12d3-a456-426614174041";
+    auto failed_create_config = config;
+    failed_create_config.storage_root = (temporary.path() / "failed-create").string();
+    failed_create_config.max_total_staging_bytes = 4;
+    CountingStorage failed_create_storage{failed_create_config.storage_root};
+    failed_create_storage.fail_create = true;
+    TransferSessionStore failed_create_store{failed_create_config, &failed_create_storage};
+    const std::string failed_create_id = "123e4567-e89b-12d3-a456-426614174057";
+    const std::string failed_create_file = "123e4567-e89b-12d3-a456-426614174058";
+    const auto failed_create = failed_create_store.handle(
+        BeginTransfer{failed_create_id, failed_create_file, 4, 4, 1, std::nullopt}, response);
+    check(failed_create.code == relay::common::ErrorCode::StorageError &&
+              !failed_create_store.state(failed_create_id).has_value(),
+          "failed storage initialization leaves no session or quota reservation");
+    failed_create_storage.fail_create = false;
+    const auto retry_create = failed_create_store.handle(
+        BeginTransfer{failed_create_id, failed_create_file, 4, 4, 1, std::nullopt}, response);
+    check(retry_create.ok() || retry_create.code == relay::common::ErrorCode::StorageError,
+          "storage initialization retry is not rejected by a stale quota reservation");
+    report_error("storage initialization retry failed", retry_create);
+    if (retry_create.code == relay::common::ErrorCode::ResourceExhausted) return;
+    if (!retry_create.ok()) return;
+    check(failed_create_store.handle(AbortTransfer{failed_create_id, failed_create_file}, response).ok(),
+          "storage initialization retry is cleaned up");
+
+    const auto initial_begin = store.handle(BeginTransfer{abort_id, abort_file, 4, 4, 1, std::nullopt}, response);
+    check(initial_begin.ok(), "abort lifecycle session begins");
+    report_error("abort lifecycle BEGIN failed", initial_begin);
+    if (!initial_begin.ok()) return;
+    storage.fail_remove = true;
+    check(store.handle(AbortTransfer{abort_id, abort_file}, response).code == relay::common::ErrorCode::StorageError &&
+              store.state(abort_id) == TransferState::Failed,
+          "failed abort reports storage failure and retains a failed session");
+    const std::string next_id = "123e4567-e89b-12d3-a456-426614174042";
+    const std::string next_file = "123e4567-e89b-12d3-a456-426614174043";
+    const auto next_begin = store.handle(BeginTransfer{next_id, next_file, 4, 4, 1, std::nullopt}, response);
+    check(next_begin.ok(),
+          "failed session releases active capacity but retains its staging-byte reservation");
+    report_error("second lifecycle BEGIN failed", next_begin);
+    if (!next_begin.ok()) return;
+    check(store.handle(AbortTransfer{next_id, next_file}, response).code == relay::common::ErrorCode::StorageError &&
+              store.state(next_id) == TransferState::Failed,
+          "second abort failure releases active capacity while retaining its staging file");
+    const std::string over_quota_id = "123e4567-e89b-12d3-a456-426614174044";
+    const auto retained_quota_error = store.handle(
+        BeginTransfer{over_quota_id, abort_file, 1, 1, 1, std::nullopt}, response);
+    check(retained_quota_error.code == relay::common::ErrorCode::ResourceExhausted &&
+              retained_quota_error.message.find("aggregate staging") != std::string::npos,
+          "failed removal continues to count against staging byte quota after active capacity is free");
+    storage.fail_remove = false;
+    check(store.cleanup_inactive().ok() && !store.state(abort_id).has_value() && !store.state(next_id).has_value(),
+          "cleanup retries failed removals and drops state only after deletion");
+    check(!std::filesystem::exists(storage.staging_path(abort_id, abort_file)) &&
+              !std::filesystem::exists(storage.staging_path(next_id, next_file)),
+          "successful failed-session cleanup removes both staging files");
+    const std::string success_abort_id = "123e4567-e89b-12d3-a456-426614174055";
+    const std::string success_abort_file = "123e4567-e89b-12d3-a456-426614174056";
+    check(store.handle(BeginTransfer{success_abort_id, success_abort_file, 4, 4, 1, std::nullopt}, response).ok() &&
+              store.handle(AbortTransfer{success_abort_id, success_abort_file}, response).ok() &&
+              std::get<AbortTransferAck>(response).removed,
+          "explicit abort removes staging data successfully");
+    const std::string quota_reuse_id = "123e4567-e89b-12d3-a456-426614174045";
+    check(store.handle(BeginTransfer{quota_reuse_id, abort_file, 8, 8, 1, std::nullopt}, response).ok(),
+          "removed staging file releases aggregate quota");
+    check(store.handle(AbortTransfer{quota_reuse_id, abort_file}, response).ok(),
+          "quota reuse session releases its active slot for later lifecycle tests");
+
+    TempDirectory expiry_directory;
+    auto expiry_config = config;
+    expiry_config.storage_root = expiry_directory.path().string();
+    expiry_config.session_inactivity_timeout_ms = 20;
+    CountingStorage expiry_storage{expiry_directory.path()};
+    TransferSessionStore expiry_store{expiry_config, &expiry_storage};
+    const std::string expiring_id = "123e4567-e89b-12d3-a456-426614174053";
+    const std::string expiring_file = "123e4567-e89b-12d3-a456-426614174054";
+    const auto expiry_begin = expiry_store.handle(BeginTransfer{expiring_id, expiring_file, 4, 4, 1, std::nullopt}, response);
+    check(expiry_begin.ok(),
+          "expiry test session begins");
+    report_error("expiry lifecycle BEGIN failed", expiry_begin);
+    if (!expiry_begin.ok()) return;
+    std::this_thread::sleep_for(std::chrono::milliseconds{30});
+    check(expiry_store.cleanup_inactive().ok() && !expiry_store.state(expiring_id).has_value(),
+          "inactive receiving session expires and is removed");
+    check(!std::filesystem::exists(expiry_storage.staging_path(expiring_id, expiring_file)),
+          "expired session cleanup removes its staging file");
+
+    const std::string concurrent_id = "123e4567-e89b-12d3-a456-426614174048";
+    const std::string concurrent_file = "123e4567-e89b-12d3-a456-426614174049";
+    const auto concurrent_begin = store.handle(BeginTransfer{concurrent_id, concurrent_file, 1, 1, 1, std::nullopt}, response);
+    check(concurrent_begin.ok(),
+          "concurrent cleanup test session begins");
+    report_error("concurrent lifecycle BEGIN failed", concurrent_begin);
+    if (!concurrent_begin.ok()) return;
+    auto concurrent_bytes = bytes_from("C");
+    std::string concurrent_hash;
+    check(relay::storage::sha256_bytes(concurrent_bytes, concurrent_hash).ok(), "concurrent chunk digest is calculated");
+    storage.block_write = true;
+    ApplicationMessage concurrent_response;
+    relay::common::EngineError concurrent_write_error;
+    std::thread chunk_thread([&] {
+        concurrent_write_error = store.handle(
+            ChunkData{concurrent_id, concurrent_file, 0, 0, 1, concurrent_hash, concurrent_bytes}, concurrent_response);
+    });
+    bool write_entered = false;
+    {
+        std::unique_lock lock{storage.block_mutex};
+        write_entered = storage.block_cv.wait_for(
+            lock, std::chrono::seconds{2}, [&] { return storage.write_entered; });
+        if (!write_entered) storage.release_write = true;
+    }
+    storage.block_cv.notify_all();
+    if (!write_entered) {
+        chunk_thread.join();
+        storage.block_write = false;
+        check(false, "chunk writer reaches the injected blocking storage write");
+        return;
+    }
+    relay::common::EngineError concurrent_cleanup_error;
+    std::thread cleanup_thread([&] { concurrent_cleanup_error = store.cleanup_inactive(); });
+    std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    {
+        std::lock_guard lock{storage.block_mutex};
+        storage.release_write = true;
+    }
+    storage.block_cv.notify_all();
+    chunk_thread.join();
+    cleanup_thread.join();
+    storage.block_write = false;
+    check(concurrent_write_error.ok() && concurrent_cleanup_error.ok() &&
+              store.state(concurrent_id) == TransferState::ReadyToFinalize,
+          "cleanup waits for an active chunk write and observes its refreshed inactivity deadline");
+    check(store.handle(AbortTransfer{concurrent_id, concurrent_file}, response).ok(),
+          "concurrent write test session aborts after cleanup serialization check");
+
+    const std::string finalized_id = "123e4567-e89b-12d3-a456-426614174046";
+    const std::string finalized_file = "123e4567-e89b-12d3-a456-426614174047";
+    const auto finalized_begin = store.handle(BeginTransfer{finalized_id, finalized_file, 1, 1, 1, std::nullopt}, response);
+    check(finalized_begin.ok(),
+          "finalized lifecycle session begins");
+    report_error("finalized lifecycle BEGIN failed", finalized_begin);
+    if (!finalized_begin.ok()) return;
+    auto final_data = bytes_from("F");
+    std::string final_hash;
+    check(relay::storage::sha256_bytes(final_data, final_hash).ok(), "finalized lifecycle digest is calculated");
+    check(store.handle(ChunkData{finalized_id, finalized_file, 0, 0, 1, final_hash, final_data}, response).ok() &&
+              store.handle(FinalizeTransfer{finalized_id, finalized_file}, response).ok(),
+          "lifecycle transfer finalizes");
+    std::this_thread::sleep_for(std::chrono::milliseconds{35});
+    check(store.cleanup_inactive().ok() && store.state(finalized_id) == TransferState::Finalized &&
+              std::filesystem::exists(storage.staging_path(finalized_id, finalized_file)),
+          "expiry cleanup preserves finalized staging files");
+    check(!store.handle(AbortTransfer{finalized_id, finalized_file}, response).ok(),
+          "finalized staging files cannot be removed by abort");
+    const std::string post_finalize_id = "123e4567-e89b-12d3-a456-426614174050";
+    const std::string post_finalize_file = "123e4567-e89b-12d3-a456-426614174051";
+    check(store.handle(BeginTransfer{post_finalize_id, post_finalize_file, 7, 7, 1, std::nullopt}, response).ok(),
+          "finalization releases active-session capacity but retains staged-byte accounting");
+    const std::string post_finalize_over_id = "123e4567-e89b-12d3-a456-426614174052";
+    check(store.handle(BeginTransfer{post_finalize_over_id, abort_file, 1, 1, 1, std::nullopt}, response).code ==
+              relay::common::ErrorCode::ResourceExhausted,
+          "finalized staging file remains charged to aggregate storage quota");
 }
 
 relay::common::EngineError receive_test_frame(
@@ -613,6 +978,15 @@ void test_tcp_integration() {
     check(app_error.ok() && std::holds_alternative<FinalizeTransferAck>(app_response) &&
               std::get<FinalizeTransferAck>(app_response).finalized,
           "FINALIZE_TRANSFER receives successful acknowledgement over TCP");
+    const std::string abort_transfer_id = "123e4567-e89b-12d3-a456-426614174060";
+    const std::string abort_file_id = "123e4567-e89b-12d3-a456-426614174061";
+    app_error = exchange_application(BeginTransfer{abort_transfer_id, abort_file_id, 1, 1, 1, std::nullopt}, app_response);
+    check(app_error.ok() && std::holds_alternative<BeginTransferAck>(app_response),
+          "ABORT integration session begins");
+    app_error = exchange_application(AbortTransfer{abort_transfer_id, abort_file_id}, app_response);
+    check(app_error.ok() && std::holds_alternative<AbortTransferAck>(app_response) &&
+              std::get<AbortTransferAck>(app_response).removed,
+          "ABORT_TRANSFER removes staging data over TCP");
     relay::transport::Frame malformed_app;
     malformed_app.operation = relay::transport::Operation::BeginTransfer;
     malformed_app.payload = {std::byte{0}};
@@ -658,7 +1032,58 @@ void test_tcp_integration() {
     check(response.operation == relay::transport::Operation::Error &&
               response.request_id == unsupported.request_id,
           "unsupported-opcode error preserves request ID");
+    bool unsupported_limit = true;
+    for (std::uint32_t attempt = 1; attempt < config.max_invalid_requests_per_connection; ++attempt) {
+        unsupported.request_id = 31 + attempt;
+        check(relay::transport::encode_frame(unsupported, config.max_payload_bytes, unsupported_bytes).ok() &&
+                  raw_socket.send_all(unsupported_bytes, std::chrono::seconds{1}).ok() &&
+                  receive_test_frame(raw_socket, config.max_payload_bytes, std::chrono::seconds{1}, response).ok() &&
+                  response.operation == relay::transport::Operation::Error,
+              "unsupported request remains rejected within its connection budget");
+    }
+    std::array<std::byte, 1> unsupported_closed{};
+    unsupported_limit = raw_socket.receive_exact(unsupported_closed, std::chrono::seconds{1}).code ==
+                        relay::common::ErrorCode::Disconnected;
+    check(unsupported_limit, "unsupported opcode requests close at the configured invalid-request limit");
     raw_socket.close();
+
+    relay::transport::TcpSocket invalid_ping_socket;
+    check(invalid_ping_socket.connect("127.0.0.1", server.bound_port(), std::chrono::seconds{1}).ok(),
+          "client connects for invalid PING limit test");
+    relay::transport::Frame invalid_ping;
+    invalid_ping.operation = relay::transport::Operation::Ping;
+    invalid_ping.payload = {std::byte{1}};
+    std::vector<std::byte> invalid_ping_bytes;
+    bool invalid_ping_responses = true;
+    for (std::uint32_t attempt = 0; attempt < 7; ++attempt) {
+        invalid_ping.request_id = 100 + attempt;
+        invalid_ping_responses = invalid_ping_responses &&
+            relay::transport::encode_frame(invalid_ping, config.max_payload_bytes, invalid_ping_bytes).ok() &&
+            invalid_ping_socket.send_all(invalid_ping_bytes, std::chrono::seconds{1}).ok() &&
+            receive_test_frame(invalid_ping_socket, config.max_payload_bytes, std::chrono::seconds{1}, response).ok() &&
+            response.operation == relay::transport::Operation::Error;
+    }
+    relay::transport::Frame valid_ping;
+    valid_ping.operation = relay::transport::Operation::Ping;
+    valid_ping.request_id = 107;
+    check(relay::transport::encode_frame(valid_ping, config.max_payload_bytes, invalid_ping_bytes).ok() &&
+              invalid_ping_socket.send_all(invalid_ping_bytes, std::chrono::seconds{1}).ok() &&
+              receive_test_frame(invalid_ping_socket, config.max_payload_bytes, std::chrono::seconds{1}, response).ok() &&
+              response.operation == relay::transport::Operation::Pong,
+          "valid request resets the consecutive invalid-request counter");
+    for (std::uint32_t attempt = 0; attempt < 8; ++attempt) {
+        invalid_ping.request_id = 200 + attempt;
+        const bool sent = relay::transport::encode_frame(invalid_ping, config.max_payload_bytes, invalid_ping_bytes).ok() &&
+            invalid_ping_socket.send_all(invalid_ping_bytes, std::chrono::seconds{1}).ok();
+        if (!sent) { invalid_ping_responses = false; break; }
+        const auto received = receive_test_frame(invalid_ping_socket, config.max_payload_bytes, std::chrono::seconds{1}, response);
+        invalid_ping_responses = invalid_ping_responses && received.ok() && response.operation == relay::transport::Operation::Error;
+    }
+    std::array<std::byte, 1> invalid_ping_closed{};
+    invalid_ping_responses = invalid_ping_responses &&
+        invalid_ping_socket.receive_exact(invalid_ping_closed, std::chrono::seconds{1}).code == relay::common::ErrorCode::Disconnected;
+    check(invalid_ping_responses, "invalid PING payloads are counted and close after the threshold");
+    invalid_ping_socket.close();
 
     relay::transport::TcpSocket malformed_socket;
     const auto malformed_connect = malformed_socket.connect("127.0.0.1", server.bound_port(), std::chrono::seconds{1});
@@ -679,6 +1104,10 @@ void test_tcp_integration() {
     check(response.operation == relay::transport::Operation::Error &&
               response.error_code == relay::common::ErrorCode::ProtocolError,
           "malformed frame produces a protocol error");
+    std::array<std::byte, 1> after_malformed_frame{};
+    check(malformed_socket.receive_exact(after_malformed_frame, std::chrono::seconds{1}).code ==
+              relay::common::ErrorCode::Disconnected,
+          "malformed transport frames close the client connection immediately");
     malformed_socket.close();
 
     relay::transport::TcpSocket timeout_socket;
@@ -805,6 +1234,7 @@ int main(const int argc, char* argv[]) {
     test_application_serialization();
     test_transfer_state_and_validation();
     test_storage_engine();
+    test_session_lifecycle();
 
     if (argc == 2 && std::string{argv[1]} == "--integration") {
         test_tcp_integration();

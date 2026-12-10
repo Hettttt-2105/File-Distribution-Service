@@ -17,6 +17,9 @@ struct EngineConfig {
     static constexpr std::size_t kDefaultMaxChunkBytes = 512U * 1024U;
     static constexpr std::uint64_t kDefaultMaxChunksPerTransfer = 20480;
     static constexpr std::size_t kDefaultMaxTransferSessions = 8;
+    static constexpr std::size_t kDefaultMaxStagedFiles = 4096;
+    static constexpr std::uint32_t kDefaultSessionInactivityTimeoutMs = 24U * 60U * 60U * 1000U;
+    static constexpr std::size_t kDefaultMaxInvalidRequestsPerConnection = 8;
 
     std::size_t worker_threads{kDefaultWorkerThreads};
     std::size_t max_frame_bytes{kDefaultMaxFrameBytes};
@@ -26,6 +29,9 @@ struct EngineConfig {
     std::size_t max_chunk_bytes{kDefaultMaxChunkBytes};
     std::uint64_t max_chunks_per_transfer{kDefaultMaxChunksPerTransfer};
     std::size_t max_transfer_sessions{kDefaultMaxTransferSessions};
+    std::size_t max_staged_files{kDefaultMaxStagedFiles};
+    std::uint32_t session_inactivity_timeout_ms{kDefaultSessionInactivityTimeoutMs};
+    std::size_t max_invalid_requests_per_connection{kDefaultMaxInvalidRequestsPerConnection};
     std::string storage_root{"relay-data"};
     std::string host{"127.0.0.1"};
     std::uint16_t port{5056};

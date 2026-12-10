@@ -15,7 +15,7 @@ bool is_valid_operation(const std::uint8_t value) {
     return (value >= static_cast<std::uint8_t>(Operation::Ping) &&
             value <= static_cast<std::uint8_t>(Operation::Shutdown)) ||
            (value >= static_cast<std::uint8_t>(Operation::BeginTransfer) &&
-            value <= static_cast<std::uint8_t>(Operation::TransferError));
+            value <= static_cast<std::uint8_t>(Operation::AbortTransferAck));
 }
 
 bool is_valid_error_code(const std::uint16_t value) {
