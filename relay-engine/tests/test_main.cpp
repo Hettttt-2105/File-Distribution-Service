@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <iostream>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <mutex>
 #include <span>
@@ -32,6 +33,9 @@
 #endif
 #include <windows.h>
 #include <aclapi.h>
+#else
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -79,6 +83,39 @@ public:
         if (fail_create) return {relay::common::ErrorCode::StorageError, "injected create failure"};
         return inner_.create_staging_file(transfer, file, size);
     }
+    relay::common::EngineError open_staging_file(const relay::storage::TransferId& transfer,
+        const relay::storage::FileId& file, std::uint64_t size, bool allow_resize) override {
+        return inner_.open_staging_file(transfer, file, size, allow_resize);
+    }
+    relay::common::EngineError write_checkpoint(const relay::storage::TransferId& transfer,
+        const relay::storage::FileId& file, std::span<const std::byte> bytes) override {
+        if (fail_checkpoint_before_write &&
+            (fail_checkpoint_transfer_id.empty() || transfer == fail_checkpoint_transfer_id))
+            return {relay::common::ErrorCode::StorageError, "injected checkpoint failure before commit"};
+        const auto result = inner_.write_checkpoint(transfer, file, bytes);
+        if (result.ok() && fail_checkpoint_after_write) {
+            fail_checkpoint_after_write = false;
+            return {relay::common::ErrorCode::StorageError, "injected lost response after checkpoint commit"};
+        }
+        return result;
+    }
+    relay::common::EngineError list_checkpoints(std::size_t max_count,
+        std::vector<relay::storage::CheckpointRef>& checkpoints) override {
+        return inner_.list_checkpoints(max_count, checkpoints);
+    }
+    relay::common::EngineError list_staging_files(std::size_t max_count,
+        std::vector<relay::storage::CheckpointRef>& files) override {
+        return inner_.list_staging_files(max_count, files);
+    }
+    relay::common::EngineError read_checkpoint(const relay::storage::TransferId& transfer,
+        const relay::storage::FileId& file, std::size_t max_bytes, std::vector<std::byte>& bytes) override {
+        return inner_.read_checkpoint(transfer, file, max_bytes, bytes);
+    }
+    relay::common::EngineError remove_checkpoint(const relay::storage::TransferId& transfer,
+        const relay::storage::FileId& file) override {
+        if (fail_checkpoint_remove) return {relay::common::ErrorCode::StorageError, "injected checkpoint removal failure"};
+        return inner_.remove_checkpoint(transfer, file);
+    }
     relay::common::EngineError write_at(const relay::storage::TransferId& transfer,
         const relay::storage::FileId& file, std::uint64_t offset, std::span<const std::byte> bytes) override {
         {
@@ -93,7 +130,10 @@ public:
         return inner_.write_at(transfer, file, offset, bytes);
     }
     relay::common::EngineError sync_file(const relay::storage::TransferId& transfer,
-        const relay::storage::FileId& file) override { return inner_.sync_file(transfer, file); }
+        const relay::storage::FileId& file) override {
+        if (fail_sync) return {relay::common::ErrorCode::StorageError, "injected file sync failure"};
+        return inner_.sync_file(transfer, file);
+    }
     relay::common::EngineError read_at(const relay::storage::TransferId& transfer,
         const relay::storage::FileId& file, std::uint64_t offset, std::span<std::byte> bytes) override {
         if (corrupt_before_read) {
@@ -118,8 +158,16 @@ public:
     std::filesystem::path staging_path(const std::string& transfer, const std::string& file) const {
         return inner_.staging_path(transfer, file);
     }
+    std::filesystem::path checkpoint_path(const std::string& transfer, const std::string& file) const {
+        return inner_.checkpoint_path(transfer, file);
+    }
     std::size_t write_count{0};
     bool fail_create{false};
+    bool fail_sync{false};
+    bool fail_checkpoint_before_write{false};
+    bool fail_checkpoint_after_write{false};
+    std::string fail_checkpoint_transfer_id;
+    bool fail_checkpoint_remove{false};
     bool corrupt_before_read{false};
     bool fail_remove{false};
     std::mutex block_mutex;
@@ -689,6 +737,10 @@ void test_storage_engine() {
     const std::string symlink_transfer = "123e4567-e89b-12d3-a456-426614174030";
     const auto staging = symlink_root.path() / "staging";
     std::filesystem::create_directories(staging);
+    std::filesystem::permissions(symlink_root.path(), std::filesystem::perms::owner_all,
+                                 std::filesystem::perm_options::replace);
+    std::filesystem::permissions(staging, std::filesystem::perms::owner_all,
+                                 std::filesystem::perm_options::replace);
     std::error_code link_error;
     std::filesystem::create_directory_symlink(outside.path(), staging / symlink_transfer, link_error);
     check(!link_error, "symlink race test creates a transfer-directory symlink");
@@ -697,6 +749,421 @@ void test_storage_engine() {
         const auto symlink_result = guarded.create_staging_file(symlink_transfer, kFileId, 1);
         check(!symlink_result.ok(), "storage refuses a symlinked transfer directory");
         check(std::filesystem::is_empty(outside.path()), "rejected symlink leaves outside directory untouched");
+    }
+#endif
+}
+
+void test_checkpoint_recovery() {
+    using namespace relay::transfer;
+    TempDirectory temporary;
+    auto config = relay::engine::EngineConfig{};
+    config.storage_root = temporary.path().string();
+    config.session_inactivity_timeout_ms = 60000;
+    TransferCheckpoint inconsistent_finalized;
+    inconsistent_finalized.metadata = BeginTransfer{kTransferId, kFileId, 4, 4, 1, std::string(64, 'a')};
+    inconsistent_finalized.state = TransferState::Finalized;
+    inconsistent_finalized.finalized_sha256 = std::string(64, 'b');
+    inconsistent_finalized.created_unix_ms = 1;
+    inconsistent_finalized.last_activity_unix_ms = 1;
+    std::vector<std::byte> encoded_checkpoint;
+    check(!encode_checkpoint(inconsistent_finalized, config, encoded_checkpoint).ok(),
+          "checkpoint encoder rejects finalized digest inconsistent with declared whole-file digest");
+    const std::string transfer_id = "123e4567-e89b-12d3-a456-426614174060";
+    const std::string file_id = "123e4567-e89b-12d3-a456-426614174061";
+    const auto first = bytes_from("abcd");
+    const auto second = bytes_from("EFGH");
+    const auto make_chunk = [&](std::uint64_t index, std::uint64_t offset,
+                                const std::vector<std::byte>& bytes) {
+        std::string digest;
+        check(relay::storage::sha256_bytes(bytes, digest).ok(), "recovery chunk digest is calculated");
+        return ChunkData{transfer_id, file_id, index, offset,
+            static_cast<std::uint32_t>(bytes.size()), digest, bytes};
+    };
+    ApplicationMessage response;
+    {
+        CountingStorage storage{temporary.path()};
+        TransferSessionStore store{config, &storage};
+        check(store.handle(BeginTransfer{transfer_id, file_id, 8, 4, 2, std::nullopt}, response).ok(),
+              "checkpoint test begins a storage-backed transfer");
+        check(store.handle(make_chunk(0, 0, first), response).ok(),
+              "first chunk checkpoint is committed before its ACK");
+        std::ofstream interrupted(temporary.path() / "checkpoints" /
+            (transfer_id + "_" + file_id + ".tmp"), std::ios::binary);
+        interrupted << "incomplete replacement";
+    }
+    {
+        CountingStorage storage{temporary.path()};
+        TransferSessionStore recovered{config, &storage};
+        check(recovered.recover().ok(), "startup restores a valid checkpoint and ignores an interrupted temporary replacement");
+        check(recovered.state(transfer_id) == TransferState::Receiving,
+              "recovered session restores its accepted-chunk state");
+        const auto writes_before_retry = storage.write_count;
+        check(recovered.handle(make_chunk(0, 0, first), response).ok() &&
+                  storage.write_count == writes_before_retry,
+              "duplicate chunk after restart is verified against staged bytes and ACKed without rewriting");
+        check(recovered.handle(make_chunk(1, 4, second), response).ok(),
+              "missing chunk can resume after recovery");
+        check(recovered.handle(FinalizeTransfer{transfer_id, file_id}, response).ok() &&
+                  recovered.state(transfer_id) == TransferState::Finalized,
+              "resumed transfer finalizes after recovered receipts and missing chunk");
+    }
+
+    const std::string lost_ack_transfer = "123e4567-e89b-12d3-a456-426614174062";
+    const std::string lost_ack_file = "123e4567-e89b-12d3-a456-426614174063";
+    {
+        CountingStorage storage{temporary.path()};
+        TransferSessionStore store{config, &storage};
+        check(store.handle(BeginTransfer{lost_ack_transfer, lost_ack_file, 4, 4, 1, std::nullopt}, response).ok(),
+              "lost-ACK test begins a transfer");
+        storage.fail_checkpoint_after_write = true;
+        check(store.handle(ChunkData{lost_ack_transfer, lost_ack_file, 0, 0, 4,
+                  [&] { std::string digest; (void)relay::storage::sha256_bytes(first, digest); return digest; }(), first}, response).code ==
+                  relay::common::ErrorCode::StorageError,
+              "injected lost response after checkpoint commit does not falsely ACK the chunk");
+    }
+    {
+        CountingStorage storage{temporary.path()};
+        TransferSessionStore recovered{config, &storage};
+        check(recovered.recover().ok() && recovered.state(lost_ack_transfer) == TransferState::ReadyToFinalize,
+              "restart restores a chunk whose durable checkpoint committed before the lost ACK");
+        check(recovered.handle(ChunkData{lost_ack_transfer, lost_ack_file, 0, 0, 4,
+                  [&] { std::string digest; (void)relay::storage::sha256_bytes(first, digest); return digest; }(), first}, response).ok(),
+              "retry after lost ACK receives idempotent duplicate ACK");
+    }
+
+    const std::string uncommitted_transfer = "123e4567-e89b-12d3-a456-426614174068";
+    const std::string uncommitted_file = "123e4567-e89b-12d3-a456-426614174069";
+    {
+        CountingStorage storage{temporary.path()};
+        TransferSessionStore store{config, &storage};
+        check(store.handle(BeginTransfer{uncommitted_transfer, uncommitted_file, 4, 4, 1, std::nullopt}, response).ok(),
+              "pre-checkpoint failure test begins a transfer");
+        storage.fail_checkpoint_before_write = true;
+        const auto digest = [&] { std::string value; (void)relay::storage::sha256_bytes(first, value); return value; }();
+        check(store.handle(ChunkData{uncommitted_transfer, uncommitted_file, 0, 0, 4, digest, first}, response).code ==
+                  relay::common::ErrorCode::StorageError,
+              "data synced but failed checkpoint write is not acknowledged");
+    }
+    {
+        CountingStorage storage{temporary.path()};
+        TransferSessionStore recovered{config, &storage};
+        check(recovered.recover().ok() && recovered.state(uncommitted_transfer) == TransferState::Created,
+              "restart does not accept bytes that lack a committed checkpoint receipt");
+        const auto digest = [&] { std::string value; (void)relay::storage::sha256_bytes(first, value); return value; }();
+        check(recovered.handle(ChunkData{uncommitted_transfer, uncommitted_file, 0, 0, 4, digest, first}, response).ok(),
+              "uncheckpointed chunk can be safely overwritten on retry");
+    }
+
+    const std::string corrupt_transfer = "123e4567-e89b-12d3-a456-426614174064";
+    const std::string corrupt_file = "123e4567-e89b-12d3-a456-426614174065";
+    {
+        CountingStorage storage{temporary.path()};
+        TransferSessionStore store{config, &storage};
+        check(store.handle(BeginTransfer{corrupt_transfer, corrupt_file, 4, 4, 1, std::nullopt}, response).ok(),
+              "corrupt-checkpoint test begins a transfer");
+    }
+    std::error_code resize_error;
+    std::filesystem::resize_file(temporary.path() / "checkpoints" /
+        (corrupt_transfer + "_" + corrupt_file + ".ckpt"), 8, resize_error);
+    check(!resize_error, "checkpoint truncation is applied for recovery test");
+    if (!resize_error) {
+        CountingStorage storage{temporary.path()};
+        TransferSessionStore recovered{config, &storage};
+        check(!recovered.recover().ok(), "truncated checkpoint is rejected during startup recovery");
+    }
+    std::error_code ignored_remove_error;
+    std::filesystem::remove(temporary.path() / "checkpoints" /
+        (corrupt_transfer + "_" + corrupt_file + ".ckpt"), ignored_remove_error);
+    std::filesystem::remove(temporary.path() / "staging" / corrupt_transfer /
+        (corrupt_file + ".part"), ignored_remove_error);
+
+    const std::string missing_stage_transfer = "123e4567-e89b-12d3-a456-426614174066";
+    const std::string missing_stage_file = "123e4567-e89b-12d3-a456-426614174067";
+    {
+        CountingStorage storage{temporary.path()};
+        TransferSessionStore store{config, &storage};
+        check(store.handle(BeginTransfer{missing_stage_transfer, missing_stage_file, 4, 4, 1, std::nullopt}, response).ok(),
+              "missing-stage recovery test begins a transfer");
+    }
+    std::error_code remove_error;
+    std::filesystem::remove(temporary.path() / "staging" / missing_stage_transfer /
+        (missing_stage_file + ".part"), remove_error);
+    check(!remove_error, "staging file is removed for recovery test");
+    if (!remove_error) {
+        CountingStorage storage{temporary.path()};
+        TransferSessionStore recovered{config, &storage};
+        check(recovered.recover().ok() && !recovered.state(missing_stage_transfer),
+              "empty CREATED checkpoint without a staging file is safely discarded after interrupted BEGIN");
+    }
+
+    const std::string partial_created_transfer = "123e4567-e89b-12d3-a456-426614174074";
+    const std::string partial_created_file = "123e4567-e89b-12d3-a456-426614174075";
+    {
+        CountingStorage storage{temporary.path()};
+        TransferSessionStore store{config, &storage};
+        check(store.handle(BeginTransfer{partial_created_transfer, partial_created_file, 8, 4, 2, std::nullopt}, response).ok(),
+              "partial CREATED recovery test begins a transfer");
+    }
+    std::error_code partial_size_error;
+    std::filesystem::resize_file(temporary.path() / "staging" / partial_created_transfer /
+        (partial_created_file + ".part"), 2, partial_size_error);
+    check(!partial_size_error, "staging file is shortened to simulate interrupted initialization");
+    if (!partial_size_error) {
+        CountingStorage storage{temporary.path()};
+        TransferSessionStore recovered{config, &storage};
+        std::error_code repaired_size_error;
+        check(recovered.recover().ok() && recovered.state(partial_created_transfer) == TransferState::Created &&
+                  std::filesystem::file_size(storage.staging_path(partial_created_transfer, partial_created_file), repaired_size_error) == 8 &&
+                  !repaired_size_error,
+              "recovery repairs size only for CREATED sessions with no accepted receipts");
+    }
+
+    const std::string tampered_transfer = "123e4567-e89b-12d3-a456-426614174070";
+    const std::string tampered_file = "123e4567-e89b-12d3-a456-426614174071";
+    {
+        CountingStorage storage{temporary.path()};
+        TransferSessionStore store{config, &storage};
+        check(store.handle(BeginTransfer{tampered_transfer, tampered_file, 4, 4, 1, std::nullopt}, response).ok(),
+              "receipt-integrity recovery test begins a transfer");
+        const auto digest = [&] { std::string value; (void)relay::storage::sha256_bytes(first, value); return value; }();
+        check(store.handle(ChunkData{tampered_transfer, tampered_file, 0, 0, 4, digest, first}, response).ok(),
+              "receipt-integrity recovery test commits a chunk");
+    }
+    {
+        std::fstream staged(temporary.path() / "staging" / tampered_transfer /
+            (tampered_file + ".part"), std::ios::in | std::ios::out | std::ios::binary);
+        staged.seekp(0);
+        staged.put('X');
+        staged.flush();
+        check(staged.good(), "staged receipt bytes are changed for recovery integrity test");
+    }
+    {
+        CountingStorage storage{temporary.path()};
+        TransferSessionStore recovered{config, &storage};
+        check(recovered.recover().ok() && !recovered.state(tampered_transfer) &&
+                  !std::filesystem::exists(storage.staging_path(tampered_transfer, tampered_file)),
+              "recovery rejects and removes staging data whose accepted receipt hash no longer matches");
+    }
+
+    const std::string cleanup_transfer = "123e4567-e89b-12d3-a456-426614174072";
+    const std::string cleanup_file = "123e4567-e89b-12d3-a456-426614174073";
+    {
+        CountingStorage storage{temporary.path()};
+        TransferSessionStore store{config, &storage};
+        check(store.handle(BeginTransfer{cleanup_transfer, cleanup_file, 4, 4, 1, std::nullopt}, response).ok(),
+              "interrupted cleanup test begins a transfer");
+        storage.fail_checkpoint_remove = true;
+        check(store.handle(AbortTransfer{cleanup_transfer, cleanup_file}, response).code ==
+                  relay::common::ErrorCode::StorageError &&
+                  !std::filesystem::exists(storage.staging_path(cleanup_transfer, cleanup_file)),
+              "simulated crash window leaves FAILED checkpoint after staging deletion");
+    }
+    {
+        CountingStorage storage{temporary.path()};
+        TransferSessionStore recovered{config, &storage};
+        check(recovered.recover().ok() &&
+                  !std::filesystem::exists(storage.checkpoint_path(cleanup_transfer, cleanup_file)),
+              "recovery finishes checkpoint deletion after interrupted failed-session cleanup");
+    }
+}
+
+void test_expired_checkpoint_failure() {
+    using namespace relay::transfer;
+    const auto wait_for_expiry_failure = [](TransferSessionStore& store) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+        do {
+            const auto result = store.cleanup_inactive();
+            if (result.code == relay::common::ErrorCode::StorageError) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        } while (std::chrono::steady_clock::now() < deadline);
+        return false;
+    };
+
+    TempDirectory temporary;
+    auto config = relay::engine::EngineConfig{};
+    config.storage_root = temporary.path().string();
+    config.max_file_bytes = 10;
+    config.max_total_staging_bytes = 10;
+    config.max_transfer_sessions = 3;
+    config.max_staged_files = 8;
+    config.session_inactivity_timeout_ms = 100;
+    ApplicationMessage response;
+    const std::string expired_id = "123e4567-e89b-12d3-a456-426614174080";
+    const std::string expired_file = "123e4567-e89b-12d3-a456-426614174081";
+    const std::string unrelated_id = "123e4567-e89b-12d3-a456-426614174082";
+    const std::string unrelated_file = "123e4567-e89b-12d3-a456-426614174083";
+    const std::string over_quota_id = "123e4567-e89b-12d3-a456-426614174084";
+    {
+        CountingStorage storage{temporary.path()};
+        TransferSessionStore store{config, &storage};
+        check(store.handle(BeginTransfer{expired_id, expired_file, 4, 4, 1, std::nullopt}, response).ok(),
+              "expiry checkpoint failure test begins the expiring session");
+        storage.fail_checkpoint_before_write = true;
+        storage.fail_checkpoint_transfer_id = expired_id;
+        check(wait_for_expiry_failure(store),
+              "expired-session FAILED checkpoint persistence failure is injected within a bounded wait");
+        check(store.state(expired_id) == TransferState::Created,
+              "failed expiry persistence leaves the durable active state and reservation intact");
+
+        std::vector<std::byte> checkpoint_before;
+        check(storage.read_checkpoint(expired_id, expired_file,
+                  maximum_checkpoint_size(config.max_chunks_per_transfer), checkpoint_before).ok(),
+              "active checkpoint is readable before blocked requests");
+        auto payload = bytes_from("data");
+        std::string digest;
+        check(relay::storage::sha256_bytes(payload, digest).ok(), "expired-session test chunk digest is calculated");
+        const auto writes_before = storage.write_count;
+        check(store.handle(ChunkData{expired_id, expired_file, 0, 0, 4, digest, payload}, response).code ==
+                  relay::common::ErrorCode::StorageError && storage.write_count == writes_before,
+              "expired session rejects CHUNK_DATA without writing or acknowledging bytes");
+        check(store.handle(BeginTransfer{expired_id, expired_file, 4, 4, 1, std::nullopt}, response).code ==
+                  relay::common::ErrorCode::StorageError,
+              "duplicate BEGIN cannot refresh an expired quarantined session");
+        check(store.handle(FinalizeTransfer{expired_id, expired_file}, response).code ==
+                  relay::common::ErrorCode::StorageError,
+              "FINALIZE cannot revive an expired quarantined session");
+        std::vector<std::byte> checkpoint_after;
+        check(storage.read_checkpoint(expired_id, expired_file,
+                  maximum_checkpoint_size(config.max_chunks_per_transfer), checkpoint_after).ok() &&
+                  checkpoint_after == checkpoint_before,
+              "rejected requests leave the expired session checkpoint timestamp and receipts unchanged");
+
+        check(store.handle(BeginTransfer{unrelated_id, unrelated_file, 6, 6, 1, std::nullopt}, response).ok(),
+              "unrelated transfer can begin while the expired session is quarantined");
+        check(store.handle(BeginTransfer{over_quota_id, expired_file, 1, 1, 1, std::nullopt}, response).code ==
+                  relay::common::ErrorCode::ResourceExhausted,
+              "expired staging bytes remain charged while FAILED persistence is unavailable");
+
+        storage.fail_checkpoint_before_write = false;
+        storage.fail_checkpoint_transfer_id.clear();
+        check(store.cleanup_inactive().ok() && !store.state(expired_id).has_value() &&
+                  !std::filesystem::exists(storage.staging_path(expired_id, expired_file)) &&
+                  !std::filesystem::exists(storage.checkpoint_path(expired_id, expired_file)),
+              "cleanup retry persists FAILED, deletes staging and checkpoint, then releases the expired session");
+        check(store.handle(BeginTransfer{over_quota_id, expired_file, 4, 4, 1, std::nullopt}, response).ok(),
+              "aggregate staging quota is reusable only after successful cleanup");
+    }
+
+    TempDirectory capacity_temporary;
+    auto capacity_config = config;
+    capacity_config.storage_root = capacity_temporary.path().string();
+    capacity_config.max_transfer_sessions = 1;
+    const std::string capacity_expired_id = "123e4567-e89b-12d3-a456-426614174089";
+    const std::string capacity_expired_file = "123e4567-e89b-12d3-a456-426614174090";
+    const std::string capacity_unrelated_id = "123e4567-e89b-12d3-a456-426614174091";
+    {
+        CountingStorage storage{capacity_temporary.path()};
+        TransferSessionStore store{capacity_config, &storage};
+        check(store.handle(BeginTransfer{capacity_expired_id, capacity_expired_file, 4, 4, 1, std::nullopt}, response).ok(),
+              "active-capacity test begins its expiring session");
+        storage.fail_checkpoint_before_write = true;
+        storage.fail_checkpoint_transfer_id = capacity_expired_id;
+        check(wait_for_expiry_failure(store),
+              "active-capacity test expires while FAILED persistence is unavailable");
+        check(store.handle(BeginTransfer{capacity_unrelated_id, unrelated_file, 1, 1, 1, std::nullopt}, response).code ==
+                  relay::common::ErrorCode::ResourceExhausted,
+              "expired session retains its active slot until FAILED state is durable");
+        storage.fail_checkpoint_before_write = false;
+        storage.fail_checkpoint_transfer_id.clear();
+        check(store.cleanup_inactive().ok() && !store.state(capacity_expired_id),
+              "active slot is released after cleanup succeeds");
+        check(store.handle(BeginTransfer{capacity_unrelated_id, unrelated_file, 1, 1, 1, std::nullopt}, response).ok(),
+              "unrelated transfer can use the released active slot");
+    }
+
+    TempDirectory restart_temporary;
+    auto restart_config = config;
+    restart_config.storage_root = restart_temporary.path().string();
+    restart_config.session_inactivity_timeout_ms = 100;
+    const std::string restart_id = "123e4567-e89b-12d3-a456-426614174085";
+    const std::string restart_file = "123e4567-e89b-12d3-a456-426614174086";
+    {
+        CountingStorage storage{restart_temporary.path()};
+        TransferSessionStore store{restart_config, &storage};
+        check(store.handle(BeginTransfer{restart_id, restart_file, 4, 4, 1, std::nullopt}, response).ok(),
+              "restart expiry test begins an active transfer");
+        storage.fail_checkpoint_before_write = true;
+        storage.fail_checkpoint_transfer_id = restart_id;
+        check(wait_for_expiry_failure(store),
+              "restart expiry test injects FAILED checkpoint persistence failure");
+    }
+    {
+        CountingStorage storage{restart_temporary.path()};
+        auto recovered_config = restart_config;
+        recovered_config.session_inactivity_timeout_ms = 1;
+        TransferSessionStore recovered{recovered_config, &storage};
+        check(recovered.recover().ok() && !recovered.state(restart_id) &&
+                  !std::filesystem::exists(storage.staging_path(restart_id, restart_file)) &&
+                  !std::filesystem::exists(storage.checkpoint_path(restart_id, restart_file)),
+              "restart recovery expires and removes the old checkpoint instead of restoring it as usable");
+    }
+}
+
+void test_posix_storage_permissions() {
+#ifndef _WIN32
+    using namespace std::filesystem;
+    const std::string transfer = "123e4567-e89b-12d3-a456-426614174087";
+    const std::string file = "123e4567-e89b-12d3-a456-426614174088";
+
+    TempDirectory insecure_root;
+    create_directories(insecure_root.path());
+    permissions(insecure_root.path(), perms::owner_all | perms::group_read | perms::group_exec,
+                perm_options::replace);
+    {
+        relay::storage::LocalStorage storage{insecure_root.path()};
+        const auto result = storage.create_staging_file(transfer, file, 1);
+        check(result.code == relay::common::ErrorCode::StorageError,
+              "POSIX storage rejects a pre-existing root with group permissions");
+    }
+    check((status(insecure_root.path()).permissions() & (perms::group_all | perms::others_all)) != perms::none,
+          "POSIX storage does not chmod an unexpected root to hide unsafe permissions");
+
+    TempDirectory insecure_checkpoint_directory;
+    create_directories(insecure_checkpoint_directory.path());
+    permissions(insecure_checkpoint_directory.path(), perms::owner_all, perm_options::replace);
+    create_directory(insecure_checkpoint_directory.path() / "staging");
+    create_directory(insecure_checkpoint_directory.path() / "checkpoints");
+    permissions(insecure_checkpoint_directory.path() / "staging", perms::owner_all, perm_options::replace);
+    permissions(insecure_checkpoint_directory.path() / "checkpoints",
+                perms::owner_all | perms::group_read | perms::group_exec, perm_options::replace);
+    {
+        relay::storage::LocalStorage storage{insecure_checkpoint_directory.path()};
+        check(storage.create_staging_file(transfer, file, 1).code == relay::common::ErrorCode::StorageError,
+              "POSIX storage rejects a pre-existing non-private checkpoint directory");
+    }
+
+    TempDirectory insecure_files;
+    const std::array<std::byte, 1> checkpoint_bytes{std::byte{0x42}};
+    std::filesystem::path staging_path;
+    std::filesystem::path checkpoint_path;
+    {
+        relay::storage::LocalStorage storage{insecure_files.path()};
+        check(storage.create_staging_file(transfer, file, 1).ok(),
+              "POSIX permission test creates a private staging file");
+        check(storage.write_checkpoint(transfer, file, checkpoint_bytes).ok(),
+              "POSIX permission test creates a private checkpoint");
+        staging_path = storage.staging_path(transfer, file);
+        checkpoint_path = storage.checkpoint_path(transfer, file);
+    }
+    permissions(staging_path, perms::owner_read | perms::owner_write | perms::group_read,
+                perm_options::replace);
+    permissions(checkpoint_path, perms::owner_read | perms::owner_write | perms::group_read,
+                perm_options::replace);
+    {
+        relay::storage::LocalStorage storage{insecure_files.path()};
+        check(!storage.open_staging_file(transfer, file, 1).ok(),
+              "POSIX recovery rejects a group-readable staging file");
+        std::vector<std::byte> readback;
+        check(!storage.read_checkpoint(transfer, file, 1024, readback).ok(),
+              "POSIX recovery rejects a group-readable checkpoint");
+    }
+    permissions(staging_path, perms::owner_read | perms::owner_write, perm_options::replace);
+    permissions(staging_path.parent_path(),
+                perms::owner_all | perms::group_read | perms::group_exec, perm_options::replace);
+    {
+        relay::storage::LocalStorage storage{insecure_files.path()};
+        check(!storage.open_staging_file(transfer, file, 1).ok(),
+              "POSIX recovery rejects a group-traversable transfer directory");
     }
 #endif
 }
@@ -748,6 +1215,9 @@ void test_session_lifecycle() {
     check(store.handle(AbortTransfer{abort_id, abort_file}, response).code == relay::common::ErrorCode::StorageError &&
               store.state(abort_id) == TransferState::Failed,
           "failed abort reports storage failure and retains a failed session");
+    check(store.cleanup_inactive().code == relay::common::ErrorCode::StorageError &&
+              store.state(abort_id) == TransferState::Failed,
+          "repeated injected deletion failure remains visible and retains failed state and its byte charge");
     const std::string next_id = "123e4567-e89b-12d3-a456-426614174042";
     const std::string next_file = "123e4567-e89b-12d3-a456-426614174043";
     const auto next_begin = store.handle(BeginTransfer{next_id, next_file, 4, 4, 1, std::nullopt}, response);
@@ -1180,8 +1650,15 @@ void test_tcp_integration() {
     stop_config.port = 0;
     stop_config.max_payload_bytes = 163;
     stop_config.max_chunk_bytes = 1;
+    TempDirectory stop_server_storage;
+    stop_config.storage_root = stop_server_storage.path().string();
     relay::transport::TcpServer stop_server{stop_config};
-    check(stop_server.start().ok(), "separate server starts for stop-during-I/O test");
+    const auto stop_server_start = stop_server.start();
+    check(stop_server_start.ok(), "separate server starts for stop-during-I/O test");
+    if (!stop_server_start.ok()) {
+        report_error("stop-during-I/O server startup", stop_server_start);
+        return;
+    }
     relay::common::EngineError stop_server_error;
     std::thread stop_server_thread([&stop_server, &stop_server_error] {
         stop_server_error = stop_server.run();
@@ -1234,6 +1711,9 @@ int main(const int argc, char* argv[]) {
     test_application_serialization();
     test_transfer_state_and_validation();
     test_storage_engine();
+    test_checkpoint_recovery();
+    test_expired_checkpoint_failure();
+    test_posix_storage_permissions();
     test_session_lifecycle();
 
     if (argc == 2 && std::string{argv[1]} == "--integration") {

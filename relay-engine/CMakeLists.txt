@@ -14,6 +14,7 @@ add_library(relay_engine_core
     src/engine/engine.cpp
     src/storage/local_storage.cpp
     src/transfer/chunk.cpp
+    src/transfer/checkpoint.cpp
     src/transfer/protocol.cpp
     src/transfer/session.cpp
     src/transport/frame.cpp

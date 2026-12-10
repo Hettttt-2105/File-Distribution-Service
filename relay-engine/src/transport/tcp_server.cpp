@@ -29,6 +29,10 @@ common::EngineError TcpServer::start() {
     if (!validation.ok()) {
         return validation;
     }
+    const auto recovery_error = transfers_.recover();
+    if (!recovery_error.ok()) {
+        return recovery_error;
+    }
     const auto runtime_error = runtime_.initialize();
     if (!runtime_error.ok()) {
         return runtime_error;

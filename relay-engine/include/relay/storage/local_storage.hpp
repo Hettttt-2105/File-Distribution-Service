@@ -17,6 +17,20 @@ public:
 
     [[nodiscard]] common::EngineError create_staging_file(
         const TransferId& transfer_id, const FileId& file_id, std::uint64_t expected_size) override;
+    [[nodiscard]] common::EngineError open_staging_file(
+        const TransferId& transfer_id, const FileId& file_id, std::uint64_t expected_size,
+        bool allow_empty_created_resize = false) override;
+    [[nodiscard]] common::EngineError write_checkpoint(
+        const TransferId& transfer_id, const FileId& file_id, std::span<const std::byte> bytes) override;
+    [[nodiscard]] common::EngineError list_checkpoints(
+        std::size_t max_count, std::vector<CheckpointRef>& checkpoints) override;
+    [[nodiscard]] common::EngineError list_staging_files(
+        std::size_t max_count, std::vector<CheckpointRef>& files) override;
+    [[nodiscard]] common::EngineError read_checkpoint(
+        const TransferId& transfer_id, const FileId& file_id, std::size_t max_bytes,
+        std::vector<std::byte>& bytes) override;
+    [[nodiscard]] common::EngineError remove_checkpoint(
+        const TransferId& transfer_id, const FileId& file_id) override;
     [[nodiscard]] common::EngineError write_at(
         const TransferId& transfer_id, const FileId& file_id, std::uint64_t offset,
         std::span<const std::byte> data) override;
@@ -31,6 +45,8 @@ public:
         const TransferId& transfer_id, const FileId& file_id, std::string& digest) override;
 
     [[nodiscard]] std::filesystem::path staging_path(
+        const TransferId& transfer_id, const FileId& file_id) const;
+    [[nodiscard]] std::filesystem::path checkpoint_path(
         const TransferId& transfer_id, const FileId& file_id) const;
 
 private:
