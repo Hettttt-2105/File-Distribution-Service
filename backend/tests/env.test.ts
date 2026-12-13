@@ -32,4 +32,10 @@ describe('backend environment validation', () => {
       RELAY_ENGINE_STORAGE_ROOT: './engine-data',
     }).relayEngineEnabled).toBe(true);
   });
+
+  it('keeps engine uploads disabled by default and requires process supervision when enabled', () => {
+    expect(parseEnvironment({ NODE_ENV: 'test', DATABASE_URL: 'postgresql://user:pass@localhost/relay' }).engineUploadsEnabled).toBe(false);
+    expect(() => parseEnvironment({ NODE_ENV: 'test', DATABASE_URL: 'postgresql://user:pass@localhost/relay', ENGINE_UPLOADS_ENABLED: 'true' }))
+      .toThrow(/ENGINE_UPLOADS_ENABLED/);
+  });
 });

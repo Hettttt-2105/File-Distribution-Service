@@ -7,8 +7,13 @@ import { LocalStorageAdapter } from './storage/local-storage.adapter';
 import { PostgresCleanupRepository } from './modules/cleanup/cleanup.repository';
 import { CleanupWorker } from './modules/cleanup/cleanup.worker';
 import { EngineSupervisor } from './engine/engine-supervisor';
+import { PostgresTransferRepository } from './modules/transfers/transfer.repository';
+import { TransferService } from './modules/transfers/transfer.service';
+import { EngineUploadService } from './modules/transfers/engine-upload.service';
+import { LocalStorageAdapter as TransferStorageAdapter } from './storage/local-storage.adapter';
 
 const SHUTDOWN_TIMEOUT_MS = 10_000;
+const MAX_HTTP_CONNECTIONS = 256;
 
 async function startServer(): Promise<void> {
   const engineSupervisor = new EngineSupervisor({
@@ -24,6 +29,13 @@ async function startServer(): Promise<void> {
     checkDatabaseHealth,
     environment: env.nodeEnv,
     engineStatus: () => engineSupervisor.status === 'up' ? 'up' : engineSupervisor.status === 'disabled' ? 'disabled' : 'down',
+  }, transfers: {
+    service: new TransferService(new PostgresTransferRepository(),
+      new TransferStorageAdapter(path.resolve(process.cwd(), env.storageRoot)), { maxUploadBytes: env.maxUploadBytes }),
+    maxUploadBytes: env.maxUploadBytes,
+    uploadTimeoutMs: env.uploadTimeoutMs,
+    engineUpload: { enabled: env.engineUploadsEnabled,
+      service: new EngineUploadService(new PostgresTransferRepository(), env.maxUploadBytes), supervisor: engineSupervisor },
   } });
   const cleanupWorker = new CleanupWorker(
     new PostgresCleanupRepository(),
@@ -47,6 +59,7 @@ async function startServer(): Promise<void> {
     );
   });
   server.requestTimeout = env.uploadTimeoutMs;
+  server.maxConnections = MAX_HTTP_CONNECTIONS;
   cleanupWorker.start();
 
   let shuttingDown = false;

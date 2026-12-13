@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { spawn, type ChildProcess } from 'node:child_process';
 import path from 'node:path';
-import { EngineClientError, EngineProtocolClient, type AuthenticatedEngineConnection, type EngineTransferStatus } from './engine-protocol';
+import { EngineClientError, EngineProtocolClient, type AuthenticatedEngineConnection, type EngineTransferStatus, type EngineBeginInput, type EngineChunkInput, type EngineChunkReceipt } from './engine-protocol';
 
 const STARTUP_DEADLINE_MS = 10_000;
 const SHUTDOWN_DEADLINE_MS = 5_000;
@@ -14,6 +14,14 @@ export interface EngineSupervisorDeadlines {
   readonly startupMs: number;
   readonly shutdownMs: number;
   readonly terminateGraceMs: number;
+}
+export interface EngineUploadLease {
+  begin(input: EngineBeginInput): Promise<void>;
+  chunk(input: EngineChunkInput): Promise<EngineChunkReceipt>;
+  finalize(transferId: string, fileId: string): Promise<void>;
+  abort(transferId: string, fileId: string): Promise<boolean>;
+  status(transferId: string): Promise<EngineTransferStatus>;
+  release(): void;
 }
 const DEFAULT_DEADLINES: EngineSupervisorDeadlines = {
   startupMs: STARTUP_DEADLINE_MS, shutdownMs: SHUTDOWN_DEADLINE_MS, terminateGraceMs: 1_000,
@@ -28,6 +36,8 @@ export class EngineSupervisor {
   private restartAttempt = 0;
   private launchPromise: Promise<boolean> | undefined;
   private statusQuery: Promise<EngineTransferStatus> | undefined;
+  private uploadLease = false;
+  private readonly readinessWaiters = new Set<() => void>();
   private readonly protocol = new EngineProtocolClient();
 
   constructor(private readonly config: EngineSupervisorConfig,
@@ -36,6 +46,24 @@ export class EngineSupervisor {
   }
 
   get status(): EngineReadiness { return this.readiness; }
+  private setReadiness(value: EngineReadiness): void {
+    this.readiness = value;
+    for (const wake of [...this.readinessWaiters]) wake();
+  }
+  private async waitForReadyConnection(timeoutMs = 15_000): Promise<AuthenticatedEngineConnection> {
+    if (this.readiness !== 'up' || !this.connection?.connected) {
+      await new Promise<void>((resolve, reject) => {
+        const wake = (): void => {
+          if (this.readiness === 'up' && this.connection?.connected) { clearTimeout(timer); this.readinessWaiters.delete(wake); resolve(); }
+          else if (this.stopRequested) { clearTimeout(timer); this.readinessWaiters.delete(wake); reject(new EngineClientError('ENGINE_UNAVAILABLE', 'engine is shutting down')); }
+        };
+        const timer = setTimeout(() => { this.readinessWaiters.delete(wake); reject(new EngineClientError('ENGINE_UNAVAILABLE', 'engine did not become ready in time')); }, timeoutMs);
+        this.readinessWaiters.add(wake);
+      });
+    }
+    if (!this.connection?.connected) throw new EngineClientError('ENGINE_UNAVAILABLE', 'engine connection is unavailable');
+    return this.connection;
+  }
 
   async start(): Promise<boolean> {
     if (!this.config.enabled) return false;
@@ -50,7 +78,7 @@ export class EngineSupervisor {
     this.stopRequested = true;
     if (this.restartTimer) clearTimeout(this.restartTimer);
     this.restartTimer = undefined;
-    this.readiness = this.config.enabled ? 'down' : 'disabled';
+    this.setReadiness(this.config.enabled ? 'down' : 'disabled');
     if (this.launchPromise) await withTimeout(this.launchPromise, this.deadlines.startupMs + this.deadlines.terminateGraceMs);
     if (this.statusQuery) {
       try { await withTimeout(this.statusQuery, 2_500); } catch { /* request failure must not block child shutdown */ }
@@ -76,7 +104,7 @@ export class EngineSupervisor {
     const connection = this.connection;
     if (this.readiness !== 'up' || !child || child.exitCode !== null || child.signalCode !== null || !connection?.connected)
       throw new EngineClientError('ENGINE_UNAVAILABLE', 'transfer engine is unavailable');
-    if (this.statusQuery) throw new EngineClientError('REQUEST_IN_PROGRESS', 'an engine request is already in progress');
+    if (this.statusQuery || this.uploadLease) throw new EngineClientError('REQUEST_IN_PROGRESS', 'an engine request is already in progress');
     const query = connection.getTransferStatus(transferId);
     this.statusQuery = query;
     try {
@@ -90,6 +118,26 @@ export class EngineSupervisor {
     }
   }
 
+  acquireUploadLease(): EngineUploadLease {
+    if (this.uploadLease || this.statusQuery) throw new EngineClientError('REQUEST_IN_PROGRESS', 'engine upload capacity is full');
+    if (this.readiness !== 'up' || !this.connection?.connected) throw new EngineClientError('ENGINE_UNAVAILABLE', 'transfer engine is unavailable');
+    this.uploadLease = true;
+    let released = false;
+    const current = async (): Promise<AuthenticatedEngineConnection> => {
+      if (released)
+        throw new EngineClientError('ENGINE_UNAVAILABLE', 'transfer engine connection is unavailable');
+      return this.waitForReadyConnection();
+    };
+    return {
+      begin: async (input) => (await current()).beginTransfer(input),
+      chunk: async (input) => (await current()).sendChunk(input),
+      finalize: async (transferId, fileId) => (await current()).finalizeTransfer(transferId, fileId),
+      abort: async (transferId, fileId) => (await current()).abortTransfer(transferId, fileId),
+      status: async (transferId) => (await current()).getTransferStatus(transferId),
+      release: () => { if (!released) { released = true; this.uploadLease = false; } },
+    };
+  }
+
   private launchOnce(): Promise<boolean> {
     if (this.launchPromise) return this.launchPromise;
     this.launchPromise = this.launch().finally(() => { this.launchPromise = undefined; });
@@ -99,7 +147,7 @@ export class EngineSupervisor {
   private async launch(): Promise<boolean> {
     if (this.stopRequested) return false;
     if (!this.config.executable || !this.config.storageRoot) throw new Error('engine executable and storage root are required');
-    this.readiness = 'starting';
+    this.setReadiness('starting');
     const secret = randomBytes(32);
     let child: ChildProcess;
     try {
@@ -108,7 +156,7 @@ export class EngineSupervisor {
       ], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, shell: false, env: this.childEnvironment() });
     } catch {
       secret.fill(0);
-      this.readiness = 'down';
+      this.setReadiness('down');
       console.error('[engine] startup or authentication failed');
       return false;
     }
@@ -129,19 +177,19 @@ export class EngineSupervisor {
         throw new Error('engine stopped during startup');
       }
       this.connection = connection;
-      this.readiness = 'up';
+      this.setReadiness('up');
       this.restartAttempt = 0;
       connection.onDisconnect(() => {
         if (this.stopRequested || this.connection !== connection) return;
         this.connection = undefined;
-        this.readiness = 'down';
+        this.setReadiness('down');
         this.child?.kill();
       });
       secret.fill(0);
       return true;
     } catch (error) {
       secret.fill(0);
-      this.readiness = 'down';
+      this.setReadiness('down');
       child.kill();
       await withTimeout(waitForExit(child), 1_000);
       if (this.child === child) this.child = undefined;
@@ -156,12 +204,12 @@ export class EngineSupervisor {
       this.child = undefined;
       this.connection?.destroy();
       this.connection = undefined;
-      this.readiness = 'down';
+      this.setReadiness('down');
       if (!this.stopRequested) this.scheduleRestart();
     });
     child.once('error', () => {
       if (this.child !== child) return;
-      this.readiness = 'down';
+      this.setReadiness('down');
       this.connection?.destroy();
       this.connection = undefined;
     });

@@ -15,8 +15,9 @@ afterEach(async () => {
 });
 
 describe('authenticated C++ engine process lifecycle', () => {
-  const integration = executableExists ? it : it.skip;
+  const integration = executableExists || process.env.RELAY_ENGINE_EXECUTABLE ? it : it.skip;
   integration('authenticates the real child, enforces storage ownership, and releases it on graceful shutdown', async () => {
+    if (!executableExists) throw new Error(`RELAY_ENGINE_EXECUTABLE does not exist: ${candidate}`);
     const base = await fs.mkdtemp(path.join(os.tmpdir(), 'relay-engine-supervisor-'));
     temporaryDirectories.push(base);
     const sharedRoot = path.join(base, 'shared');

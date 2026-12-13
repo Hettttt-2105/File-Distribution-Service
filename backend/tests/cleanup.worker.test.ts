@@ -140,6 +140,16 @@ afterEach(async () => {
 });
 
 describe('cleanup and recovery worker', () => {
+  it('protects the reserved application storage key for an ENGINE_READY private engine artifact', async () => {
+    const { root, storage, repository, worker } = await makeContext();
+    const key = await store(storage);
+    const id = addRecord(repository, key, 'ENGINE_READY', old(), null, 'ENGINE_READY');
+    const summary = await worker.runOnce();
+    expect(repository.records.get(id)?.transferStatus).toBe('ENGINE_READY');
+    expect(summary.failed).toBe(0);
+    await expect(readdir(path.join(root, 'final'))).resolves.toContain(key);
+  });
+
   it.each(['UPLOADING', 'VERIFYING'])('recovers stale %s rows before removing their storage files', async (status) => {
     const { root, storage, repository, worker } = await makeContext();
     const key = await store(storage);

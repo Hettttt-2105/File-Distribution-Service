@@ -14,6 +14,7 @@ export interface CompletedTransferInput extends PendingTransferInput {
   readonly sizeBytes: number;
   readonly sha256: string;
 }
+export interface EngineReadyTransferInput extends CompletedTransferInput {}
 
 export interface CompletedTransfer {
   readonly transferId: string;
@@ -44,6 +45,7 @@ export interface TransferRepository {
   touchActive(transferId: string): Promise<void>;
   markVerifying(transferId: string, fileId: string, sizeBytes: number): Promise<void>;
   markCompleted(input: CompletedTransferInput): Promise<CompletedTransfer>;
+  markEngineReady(input: EngineReadyTransferInput): Promise<void>;
   markFailed(transferId: string, fileId: string, failureCode: string): Promise<void>;
 }
 
@@ -136,6 +138,25 @@ export class PostgresTransferRepository implements TransferRepository {
     } finally {
       client.release();
     }
+  }
+
+  async markEngineReady(input: EngineReadyTransferInput): Promise<void> {
+    const client = await this.database.connect();
+    try {
+      await inTransaction(client, async () => {
+        const file = await client.query(
+          `UPDATE transfer_files SET status = 'ENGINE_READY', size_bytes = $3, sha256 = $4, updated_at = NOW()
+           WHERE id = $1 AND transfer_id = $2 AND status = 'VERIFYING'`,
+          [input.fileId, input.transferId, input.sizeBytes, input.sha256]
+        );
+        const transfer = await client.query(
+          `UPDATE transfers SET status = 'ENGINE_READY', total_size_bytes = $2, verified_at = NOW(), updated_at = NOW()
+           WHERE id = $1 AND status = 'VERIFYING' AND expires_at IS NULL`,
+          [input.transferId, input.sizeBytes]
+        );
+        if (file.rowCount !== 1 || transfer.rowCount !== 1) throw new Error('Engine transfer state transition failed');
+      });
+    } finally { client.release(); }
   }
 
   async markFailed(transferId: string, fileId: string, failureCode: string): Promise<void> {

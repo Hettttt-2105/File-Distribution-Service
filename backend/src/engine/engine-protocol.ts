@@ -5,6 +5,7 @@ const HEADER_SIZE = 14;
 const VERSION = 2;
 const AUTH_DEADLINE_MS = 2_000;
 const IO_DEADLINE_MS = 2_000;
+const TRANSFER_IO_DEADLINE_MS = 30_000;
 const MAX_BUFFERED_FRAME_BYTES = 1_048_576 + HEADER_SIZE;
 const CONTEXT = Buffer.from('relay-loopback-tcp', 'utf8');
 
@@ -13,12 +14,15 @@ export type EngineTransferStatus =
   | { readonly transferId: string; readonly state: 'CREATED' | 'RECEIVING' | 'READY_TO_FINALIZE' | 'FINALIZED' | 'FAILED';
       readonly expectedFileSize: bigint; readonly chunkSize: number; readonly totalChunks: bigint;
       readonly acceptedChunks: bigint; readonly lastActivityUnixMs: bigint };
+export interface EngineBeginInput { readonly transferId: string; readonly fileId: string; readonly fileSize: bigint; readonly chunkSize: number; readonly totalChunks: bigint; readonly sha256: string; }
+export interface EngineChunkInput { readonly transferId: string; readonly fileId: string; readonly index: bigint; readonly offset: bigint; readonly bytes: Buffer; readonly sha256: string; }
+export interface EngineChunkReceipt { readonly transferId: string; readonly fileId: string; readonly index: bigint; }
 
 export type EngineClientErrorCode = 'ENGINE_UNAVAILABLE' | 'AUTHENTICATION_FAILED' | 'REQUEST_TIMEOUT' |
   'CONNECTION_CLOSED' | 'PROTOCOL_ERROR' | 'ENGINE_REPORTED_FAILURE' | 'REQUEST_IN_PROGRESS';
 
 export class EngineClientError extends Error {
-  constructor(readonly code: EngineClientErrorCode, message: string) { super(message); this.name = 'EngineClientError'; }
+  constructor(readonly code: EngineClientErrorCode, message: string, readonly engineCode?: number) { super(message); this.name = 'EngineClientError'; }
 }
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -191,6 +195,74 @@ export class AuthenticatedEngineConnection {
     });
   }
 
+  async beginTransfer(input: EngineBeginInput): Promise<void> {
+    validateTransferIdentity(input.transferId, input.fileId);
+    if (input.fileSize <= 0n || input.chunkSize <= 0 || input.totalChunks <= 0n ||
+        (input.fileSize - 1n) / BigInt(input.chunkSize) + 1n !== input.totalChunks || !/^[a-f0-9]{64}$/i.test(input.sha256))
+      throw new EngineClientError('PROTOCOL_ERROR', 'invalid BEGIN_TRANSFER metadata');
+    const payload = Buffer.concat([stringField(input.transferId), stringField(input.fileId), u64(input.fileSize),
+      u32(input.chunkSize), u64(input.totalChunks), Buffer.from([1]), stringField(input.sha256.toLowerCase())]);
+    await this.withExclusive(async () => {
+      const response = await this.exchange(0x10, undefined, payload, TRANSFER_IO_DEADLINE_MS);
+      if (response.opcode === 0x16) throw engineFailure(response.payload);
+      if (response.opcode !== 0x11) throw new EngineClientError('PROTOCOL_ERROR', 'unexpected BEGIN_TRANSFER response');
+      const reader = new PayloadReader(response.payload);
+      if (reader.string(36).toLowerCase() !== input.transferId.toLowerCase() ||
+          reader.string(36).toLowerCase() !== input.fileId.toLowerCase() || reader.u32() !== input.chunkSize ||
+          reader.u64() !== input.totalChunks || reader.u8() !== 1 || !reader.done())
+        throw new EngineClientError('PROTOCOL_ERROR', 'BEGIN_TRANSFER acknowledgement does not match request');
+    });
+  }
+
+  async sendChunk(input: EngineChunkInput): Promise<EngineChunkReceipt> {
+    validateTransferIdentity(input.transferId, input.fileId);
+    if (input.bytes.length === 0 || input.bytes.length > 524_288 || !/^[a-f0-9]{64}$/i.test(input.sha256))
+      throw new EngineClientError('PROTOCOL_ERROR', 'invalid CHUNK_DATA metadata');
+    const payload = Buffer.concat([stringField(input.transferId), stringField(input.fileId), u64(input.index), u64(input.offset),
+      u32(input.bytes.length), stringField(input.sha256.toLowerCase()), input.bytes]);
+    return this.withExclusive(async () => {
+      const response = await this.exchange(0x12, undefined, payload, TRANSFER_IO_DEADLINE_MS);
+      if (response.opcode === 0x16) throw engineFailure(response.payload);
+      if (response.opcode !== 0x13) throw new EngineClientError('PROTOCOL_ERROR', 'unexpected CHUNK_DATA response');
+      const reader = new PayloadReader(response.payload);
+      const transferId = reader.string(36); const fileId = reader.string(36); const index = reader.u64();
+      const accepted = reader.u8(); const errorCode = reader.u16();
+      if (!reader.done() || transferId.toLowerCase() !== input.transferId.toLowerCase() ||
+          fileId.toLowerCase() !== input.fileId.toLowerCase() || index !== input.index || accepted !== 1 || errorCode !== 0)
+        throw new EngineClientError('PROTOCOL_ERROR', 'CHUNK_ACK does not match the sent chunk');
+      return { transferId, fileId, index };
+    });
+  }
+
+  async finalizeTransfer(transferId: string, fileId: string): Promise<void> {
+    validateTransferIdentity(transferId, fileId);
+    const payload = Buffer.concat([stringField(transferId), stringField(fileId)]);
+    await this.withExclusive(async () => {
+      const response = await this.exchange(0x14, undefined, payload, TRANSFER_IO_DEADLINE_MS);
+      if (response.opcode === 0x16) throw engineFailure(response.payload);
+      if (response.opcode !== 0x15) throw new EngineClientError('PROTOCOL_ERROR', 'unexpected FINALIZE_TRANSFER response');
+      const reader = new PayloadReader(response.payload);
+      if (reader.string(36).toLowerCase() !== transferId.toLowerCase() || reader.string(36).toLowerCase() !== fileId.toLowerCase() ||
+          reader.u8() !== 1 || reader.u64() !== 0n || !reader.done())
+        throw new EngineClientError('PROTOCOL_ERROR', 'FINALIZE_TRANSFER was not confirmed');
+    });
+  }
+
+  async abortTransfer(transferId: string, fileId: string): Promise<boolean> {
+    validateTransferIdentity(transferId, fileId);
+    const payload = Buffer.concat([stringField(transferId), stringField(fileId)]);
+    return this.withExclusive(async () => {
+      const response = await this.exchange(0x17, undefined, payload, TRANSFER_IO_DEADLINE_MS);
+      if (response.opcode === 0x16) throw engineFailure(response.payload);
+      if (response.opcode !== 0x18) throw new EngineClientError('PROTOCOL_ERROR', 'unexpected ABORT_TRANSFER response');
+      const reader = new PayloadReader(response.payload);
+      if (reader.string(36).toLowerCase() !== transferId.toLowerCase() || reader.string(36).toLowerCase() !== fileId.toLowerCase())
+        throw new EngineClientError('PROTOCOL_ERROR', 'ABORT_TRANSFER acknowledgement identity mismatch');
+      const removed = reader.u8(); if (removed > 1 || !reader.done()) throw new EngineClientError('PROTOCOL_ERROR', 'malformed ABORT_TRANSFER acknowledgement');
+      return removed === 1;
+    });
+  }
+
   destroy(): void { this.socket.destroy(); }
   get connected(): boolean { return !this.socket.destroyed; }
   onDisconnect(callback: () => void): void {
@@ -198,11 +270,11 @@ export class AuthenticatedEngineConnection {
     this.socket.once('close', callback);
   }
 
-  private async exchange(opcode: number, expected: number | undefined, payload = Buffer.alloc(0)):
+  private async exchange(opcode: number, expected: number | undefined, payload = Buffer.alloc(0), timeoutMs = IO_DEADLINE_MS):
     Promise<{ opcode: number; payload: Buffer }> {
     if (!this.connected) throw new EngineClientError('CONNECTION_CLOSED', 'authenticated engine connection is closed');
     const id = this.requestId++ >>> 0;
-    const deadline = Date.now() + IO_DEADLINE_MS;
+    const deadline = Date.now() + timeoutMs;
     await write(this.socket, frame(opcode, id, payload), deadline);
     const response = await readFrame(this.reader, deadline);
     if (response.version !== VERSION || response.requestId !== id || (expected !== undefined && response.opcode !== expected) ||
@@ -216,7 +288,7 @@ export class AuthenticatedEngineConnection {
     this.busy = true;
     try { return await action(); }
     catch (error) {
-      this.socket.destroy();
+      if (!(error instanceof EngineClientError) || error.code !== 'ENGINE_REPORTED_FAILURE') this.socket.destroy();
       if (error instanceof EngineClientError) throw error;
       const message = error instanceof Error ? error.message : '';
       const code: EngineClientErrorCode = /deadline/i.test(message) ? 'REQUEST_TIMEOUT' :
@@ -225,6 +297,41 @@ export class AuthenticatedEngineConnection {
         code === 'CONNECTION_CLOSED' ? 'engine connection closed during request' : 'engine protocol request failed');
     } finally { this.busy = false; }
   }
+}
+
+function validateTransferIdentity(transferId: string, fileId: string): void {
+  if (!UUID_PATTERN.test(transferId) || !UUID_PATTERN.test(fileId)) throw new EngineClientError('PROTOCOL_ERROR', 'transfer and file IDs must be UUIDs');
+}
+function stringField(value: string): Buffer {
+  const data = Buffer.from(value, 'utf8'); const length = Buffer.alloc(2);
+  if (data.length > 0xffff) throw new EngineClientError('PROTOCOL_ERROR', 'engine string field is too long');
+  length.writeUInt16BE(data.length); return Buffer.concat([length, data]);
+}
+function u32(value: number): Buffer { const out = Buffer.alloc(4); out.writeUInt32BE(value); return out; }
+function u64(value: bigint): Buffer {
+  if (value < 0n || value > 0xffff_ffff_ffff_ffffn) throw new EngineClientError('PROTOCOL_ERROR', 'engine integer is out of range');
+  const out = Buffer.alloc(8); out.writeBigUInt64BE(value); return out;
+}
+class PayloadReader {
+  private offset = 0;
+  constructor(private readonly payload: Buffer) {}
+  private take(size: number): Buffer {
+    if (this.offset + size > this.payload.length) throw new EngineClientError('PROTOCOL_ERROR', 'truncated engine response payload');
+    const result = this.payload.subarray(this.offset, this.offset + size); this.offset += size; return result;
+  }
+  string(maxLength = 0xffff): string { const length = this.u16(); if (length > maxLength) throw new EngineClientError('PROTOCOL_ERROR', 'engine response string exceeds limit'); return this.take(length).toString('utf8'); }
+  u8(): number { return this.take(1)[0]!; }
+  u16(): number { return this.take(2).readUInt16BE(0); }
+  u32(): number { return this.take(4).readUInt32BE(0); }
+  u64(): bigint { return this.take(8).readBigUInt64BE(0); }
+  done(): boolean { return this.offset === this.payload.length; }
+}
+function engineFailure(payload: Buffer): EngineClientError {
+  try {
+    const reader = new PayloadReader(payload); const code = reader.u16(); reader.string();
+    if (!reader.done() || code < 1 || code > 12) throw new Error('invalid engine error');
+    return new EngineClientError('ENGINE_REPORTED_FAILURE', 'engine rejected transfer operation', code);
+  } catch { return new EngineClientError('PROTOCOL_ERROR', 'malformed engine error response'); }
 }
 
 function decodeTransferStatus(payload: Buffer, expectedId: string): EngineTransferStatus {

@@ -9,6 +9,9 @@ import { createApp } from '../src/app';
 import { LocalStorageAdapter } from '../src/storage/local-storage.adapter';
 import type { PendingTransferInput, CompletedTransferInput, CompletedTransfer, TransferRepository } from '../src/modules/transfers/transfer.repository';
 import { TransferService } from '../src/modules/transfers/transfer.service';
+import { EngineUploadService } from '../src/modules/transfers/engine-upload.service';
+import type { EngineSupervisor, EngineUploadLease } from '../src/engine/engine-supervisor';
+import { EngineClientError } from '../src/engine/engine-protocol';
 
 const roots: string[] = [];
 
@@ -57,6 +60,11 @@ class MemoryTransferRepository implements TransferRepository {
     };
   }
 
+  async markEngineReady(input: CompletedTransferInput): Promise<void> {
+    const row = this.rows.get(input.transferId);
+    if (row) Object.assign(row, { status: 'ENGINE_READY', sizeBytes: input.sizeBytes, sha256: input.sha256 });
+  }
+
   async markFailed(transferId: string, _fileId: string, _failureCode: string): Promise<void> {
     const row = this.rows.get(transferId);
     if (row) row.status = 'FAILED';
@@ -93,6 +101,79 @@ afterEach(async () => {
 });
 
 describe('single-file upload flow', () => {
+  it('keeps the engine upload route disabled without changing the Node upload route', async () => {
+    const context = await createUploadTestContext();
+    const response = await request(context.app).post('/api/transfers/upload/engine')
+      .set('X-File-Size', '4').set('X-File-SHA256', createHash('sha256').update('data').digest('hex'))
+      .attach('file', Buffer.from('data'), 'data.txt').expect(503);
+    expect(response.body.errors[0].code).toBe('ENGINE_UNAVAILABLE');
+    expect([...context.repository.rows.values()]).toHaveLength(0);
+  });
+
+  it('streams one engine chunk and persists a private ENGINE_READY state after final confirmation', async () => {
+    const context = await createUploadTestContext();
+    const calls: string[] = [];
+    const lease: EngineUploadLease = {
+      begin: async () => { calls.push('begin'); },
+      chunk: async (chunk) => { calls.push(`chunk:${chunk.index}`); return { transferId: chunk.transferId, fileId: chunk.fileId, index: chunk.index }; },
+      finalize: async () => { calls.push('finalize'); },
+      abort: async () => true,
+      status: async (transferId) => ({ transferId, state: 'FINALIZED', expectedFileSize: 4n, chunkSize: 512 * 1024,
+        totalChunks: 1n, acceptedChunks: 1n, lastActivityUnixMs: 1n }),
+      release: () => undefined,
+    };
+    const supervisor = { acquireUploadLease: () => lease } as unknown as EngineSupervisor;
+    const engineService = new EngineUploadService(context.repository, 100);
+    const app = createApp({ transfers: { service: new TransferService(context.repository, context.storage, { maxUploadBytes: 100 }),
+      maxUploadBytes: 100, engineUpload: { enabled: true, service: engineService, supervisor } } });
+    const bytes = Buffer.from('data');
+    const response = await request(app).post('/api/transfers/upload/engine')
+      .set('X-File-Size', String(bytes.length)).set('X-File-SHA256', createHash('sha256').update(bytes).digest('hex'))
+      .attach('file', bytes, 'engine.txt').expect(202);
+    expect(calls).toEqual(['begin', 'chunk:0', 'finalize']);
+    expect(response.body.data).toMatchObject({ state: 'ENGINE_READY', published: false, sizeBytes: 4, managementToken: expect.any(String) });
+    expect(response.body.data).not.toHaveProperty('storageKey');
+    expect([...context.repository.rows.values()][0]?.status).toBe('ENGINE_READY');
+  });
+
+  it('rejects engine uploads whose content digest differs and confirms abort before marking failed', async () => {
+    const context = await createUploadTestContext();
+    let aborted = 0;
+    const lease: EngineUploadLease = {
+      begin: async () => undefined, chunk: async (chunk) => ({ transferId: chunk.transferId, fileId: chunk.fileId, index: chunk.index }),
+      finalize: async () => { throw new Error('must not finalize mismatched content'); },
+      abort: async () => { aborted++; return true; },
+      status: async (transferId) => ({ transferId, state: 'RECEIVING', expectedFileSize: 4n, chunkSize: 512 * 1024,
+        totalChunks: 1n, acceptedChunks: 1n, lastActivityUnixMs: 1n }), release: () => undefined,
+    };
+    const app = createApp({ transfers: { service: new TransferService(context.repository, context.storage, { maxUploadBytes: 100 }),
+      maxUploadBytes: 100, engineUpload: { enabled: true, service: new EngineUploadService(context.repository, 100),
+        supervisor: { acquireUploadLease: () => lease } as unknown as EngineSupervisor } } });
+    await request(app).post('/api/transfers/upload/engine').set('X-File-Size', '4').set('X-File-SHA256', '0'.repeat(64))
+      .attach('file', Buffer.from('data'), 'bad.txt').expect(422);
+    expect(aborted).toBe(1);
+    expect([...context.repository.rows.values()][0]?.status).toBe('FAILED');
+  });
+
+  it('maps engine staging capacity errors to a controlled retryable service response', async () => {
+    const context = await createUploadTestContext();
+    const lease: EngineUploadLease = {
+      begin: async () => { throw new EngineClientError('ENGINE_REPORTED_FAILURE', 'private engine message', 9); },
+      chunk: async () => { throw new Error('not reached'); }, finalize: async () => undefined,
+      abort: async () => true, status: async (transferId) => ({ transferId, state: 'NOT_FOUND' }), release: () => undefined,
+    };
+    const app = createApp({ transfers: { service: new TransferService(context.repository, context.storage, { maxUploadBytes: 100 }),
+      maxUploadBytes: 100, engineUpload: { enabled: true, service: new EngineUploadService(context.repository, 100),
+        supervisor: { acquireUploadLease: () => lease } as unknown as EngineSupervisor } } });
+    const bytes = Buffer.from('capacity');
+    const response = await request(app).post('/api/transfers/upload/engine')
+      .set('X-File-Size', String(bytes.length)).set('X-File-SHA256', createHash('sha256').update(bytes).digest('hex'))
+      .attach('file', bytes, 'capacity.txt').expect(503);
+    expect(response.body.errors[0].code).toBe('ENGINE_CAPACITY_EXHAUSTED');
+    expect([...context.repository.rows.values()][0]?.status).toBe('FAILED');
+    expect(JSON.stringify(response.body)).not.toContain('private engine message');
+  });
+
   it('uploads a file and records a completed transfer', async () => {
     const context = await createUploadTestContext();
     const response = await request(context.app)

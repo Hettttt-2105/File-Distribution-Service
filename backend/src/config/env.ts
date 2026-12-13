@@ -14,6 +14,7 @@ const envSchema = z.object({
   INCOMPLETE_UPLOAD_TIMEOUT_MS: z.coerce.number().int().min(60_000).max(2_592_000_000).default(86_400_000),
   CLEANUP_INTERVAL_MS: z.coerce.number().int().min(1_000).max(86_400_000).default(300_000),
   RELAY_ENGINE_ENABLED: z.enum(['true', 'false']).default('false').transform((value) => value === 'true'),
+  ENGINE_UPLOADS_ENABLED: z.enum(['true', 'false']).default('false').transform((value) => value === 'true'),
   RELAY_ENGINE_EXECUTABLE: z.string().trim().min(1).optional(),
   RELAY_ENGINE_STORAGE_ROOT: z.string().trim().min(1).optional(),
   FRONTEND_BASE_URL: z.string().url().refine((value) => {
@@ -38,6 +39,9 @@ const envSchema = z.object({
   if (value.RELAY_ENGINE_ENABLED && !value.RELAY_ENGINE_STORAGE_ROOT) {
     context.addIssue({ code: 'custom', path: ['RELAY_ENGINE_STORAGE_ROOT'], message: 'is required when RELAY_ENGINE_ENABLED=true' });
   }
+  if (value.ENGINE_UPLOADS_ENABLED && !value.RELAY_ENGINE_ENABLED) {
+    context.addIssue({ code: 'custom', path: ['ENGINE_UPLOADS_ENABLED'], message: 'requires RELAY_ENGINE_ENABLED=true' });
+  }
 });
 
 export interface EnvConfig {
@@ -51,6 +55,7 @@ export interface EnvConfig {
   readonly cleanupIntervalMs: number;
   readonly frontendBaseUrl: string;
   readonly relayEngineEnabled: boolean;
+  readonly engineUploadsEnabled: boolean;
   readonly relayEngineExecutable?: string;
   readonly relayEngineStorageRoot?: string;
 }
@@ -87,6 +92,7 @@ export function parseEnvironment(raw: NodeJS.ProcessEnv): EnvConfig {
     cleanupIntervalMs: parsed.data.CLEANUP_INTERVAL_MS,
     frontendBaseUrl: parsed.data.FRONTEND_BASE_URL.replace(/\/$/, ''),
     relayEngineEnabled: parsed.data.RELAY_ENGINE_ENABLED,
+    engineUploadsEnabled: parsed.data.ENGINE_UPLOADS_ENABLED,
     relayEngineExecutable: parsed.data.RELAY_ENGINE_EXECUTABLE,
     relayEngineStorageRoot: parsed.data.RELAY_ENGINE_STORAGE_ROOT,
   });

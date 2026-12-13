@@ -5,10 +5,17 @@ import { PostgresTransferRepository } from './transfer.repository';
 import { TransferService } from './transfer.service';
 import { LocalStorageAdapter } from '../../storage/local-storage.adapter';
 import { createUploadController } from './transfer.controller';
+import { createEngineUploadController } from './engine-upload.controller';
+import type { EngineSupervisor } from '../../engine/engine-supervisor';
+import { EngineUploadService } from './engine-upload.service';
+import { AppError } from '../../utils/app-error';
+import type { RequestHandler } from 'express';
 
 export interface TransferRouteDependencies {
   readonly service: TransferService;
   readonly maxUploadBytes: number;
+  readonly uploadTimeoutMs?: number;
+  readonly engineUpload?: { readonly enabled: boolean; readonly service: EngineUploadService; readonly supervisor: EngineSupervisor };
 }
 
 function defaultDependencies(): TransferRouteDependencies {
@@ -26,5 +33,9 @@ function defaultDependencies(): TransferRouteDependencies {
 export function createTransferRouter(dependencies = defaultDependencies()): Router {
   const router = Router();
   router.post('/upload', createUploadController(dependencies));
+  const unavailable: RequestHandler = (_req, _res, next) => next(new AppError('Engine-backed uploads are unavailable', 503, 'ENGINE_UNAVAILABLE'));
+  router.post('/upload/engine', dependencies.engineUpload ? createEngineUploadController({
+    ...dependencies.engineUpload, maxUploadBytes: dependencies.maxUploadBytes, uploadTimeoutMs: dependencies.uploadTimeoutMs,
+  }) : unavailable);
   return router;
 }

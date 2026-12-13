@@ -1,4 +1,4 @@
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import net, { type Socket, type Server } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import { EngineClientError, EngineProtocolClient } from '../src/engine/engine-protocol';
@@ -234,3 +234,66 @@ describe('authenticated engine status protocol', () => {
     closedConnection.destroy();
   }, 8_000);
 });
+
+describe('authenticated engine chunk protocol', () => {
+  it('validates BEGIN, CHUNK_ACK, FINALIZE, and ABORT response identities', async () => {
+    const secret = randomBytes(32);
+    const fileId = '123e4567-e89b-12d3-a456-426614174001';
+    let requestCount = 0;
+    const fake = await listen((socket) => {
+      void (async () => {
+        const init = await readFrame(socket); const clientNonce = init.payload; const serverNonce = randomBytes(32);
+        sendFrame(socket, 6, init.id, Buffer.concat([serverNonce, proof(secret, 'relay/engine-auth/server/v2', clientNonce, serverNonce)]));
+        await readFrame(socket); sendFrame(socket, 8, init.id, proof(secret, 'relay/engine-auth/complete/v2', clientNonce, serverNonce));
+        const ping = await readFrame(socket); sendFrame(socket, 2, ping.id);
+        while (!socket.destroyed) {
+          const request = await readFrame(socket); requestCount++;
+          if (request.opcode === 0x10) {
+            const ack = Buffer.concat([stringWire(TRANSFER_ID), stringWire(fileId), u32Wire(4), u64Wire(1n), Buffer.from([1])]);
+            sendFrame(socket, 0x11, request.id, ack);
+          } else if (request.opcode === 0x12) {
+            const ack = Buffer.concat([stringWire(TRANSFER_ID), stringWire(fileId), u64Wire(0n), Buffer.from([1, 0, 0])]);
+            sendFrame(socket, 0x13, request.id, ack);
+          } else if (request.opcode === 0x14) {
+            sendFrame(socket, 0x15, request.id, Buffer.concat([stringWire(TRANSFER_ID), stringWire(fileId), Buffer.from([1]), u64Wire(0n)]));
+          } else if (request.opcode === 0x17) {
+            sendFrame(socket, 0x18, request.id, Buffer.concat([stringWire(TRANSFER_ID), stringWire(fileId), Buffer.from([1])]));
+          } else break;
+        }
+      })().catch((error: unknown) => socket.destroy(error as Error));
+    });
+    const connection = await new EngineProtocolClient().connectAndAuthenticate(fake.port, secret);
+    await expect(connection.beginTransfer({ transferId: TRANSFER_ID, fileId, fileSize: 4n, chunkSize: 4, totalChunks: 1n,
+      sha256: 'a'.repeat(64) })).resolves.toBeUndefined();
+    const data = Buffer.from('data');
+    await expect(connection.sendChunk({ transferId: TRANSFER_ID, fileId, index: 0n, offset: 0n, bytes: data,
+      sha256: createHash('sha256').update(data).digest('hex') })).resolves.toMatchObject({ index: 0n });
+    await expect(connection.finalizeTransfer(TRANSFER_ID, fileId)).resolves.toBeUndefined();
+    await expect(connection.abortTransfer(TRANSFER_ID, fileId)).resolves.toBe(true);
+    expect(requestCount).toBe(4);
+    connection.destroy();
+  });
+
+  it('does not accept mismatched chunk acknowledgements', async () => {
+    const secret = randomBytes(32); const fileId = '123e4567-e89b-12d3-a456-426614174001';
+    const fake = await listen((socket) => {
+      void (async () => {
+        const init = await readFrame(socket); const engineNonce = randomBytes(32);
+        sendFrame(socket, 6, init.id, Buffer.concat([engineNonce, proof(secret, 'relay/engine-auth/server/v2', init.payload, engineNonce)]));
+        await readFrame(socket); sendFrame(socket, 8, init.id, proof(secret, 'relay/engine-auth/complete/v2', init.payload, engineNonce));
+        const ping = await readFrame(socket); sendFrame(socket, 2, ping.id);
+        const chunk = await readFrame(socket);
+        sendFrame(socket, 0x13, chunk.id, Buffer.concat([stringWire(TRANSFER_ID), stringWire(fileId), u64Wire(1n), Buffer.from([1, 0, 0])]));
+      })().catch((error: unknown) => socket.destroy(error as Error));
+    });
+    const connection = await new EngineProtocolClient().connectAndAuthenticate(fake.port, secret);
+    await expect(connection.sendChunk({ transferId: TRANSFER_ID, fileId, index: 0n, offset: 0n,
+      bytes: Buffer.from('data'), sha256: createHash('sha256').update('data').digest('hex') }))
+      .rejects.toMatchObject({ code: 'PROTOCOL_ERROR' });
+    connection.destroy();
+  });
+});
+
+function stringWire(value: string): Buffer { const bytes = Buffer.from(value); const size = Buffer.alloc(2); size.writeUInt16BE(bytes.length); return Buffer.concat([size, bytes]); }
+function u32Wire(value: number): Buffer { const bytes = Buffer.alloc(4); bytes.writeUInt32BE(value); return bytes; }
+function u64Wire(value: bigint): Buffer { const bytes = Buffer.alloc(8); bytes.writeBigUInt64BE(value); return bytes; }
