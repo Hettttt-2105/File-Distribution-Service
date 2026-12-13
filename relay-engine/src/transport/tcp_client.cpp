@@ -115,6 +115,44 @@ common::EngineError TcpClient::request_shutdown(const std::uint32_t request_id) 
     return exchange(request, Operation::Shutdown, request_id);
 }
 
+common::EngineError TcpClient::get_transfer_status(
+    const std::string_view transfer_id, transfer::TransferStatusResponse& status, const std::uint32_t request_id) {
+    if (!secret_) return {common::ErrorCode::InvalidState, "transfer status requires an authenticated engine connection"};
+    const auto connect_error = connect();
+    if (!connect_error.ok()) return connect_error;
+    transfer::ApplicationMessage application_request = transfer::TransferStatusRequest{std::string{transfer_id}};
+    Frame request;
+    request.protocol_version = kAuthenticatedProtocolVersion;
+    request.request_id = request_id;
+    request.operation = transfer::opcode_for(application_request);
+    auto error = transfer::encode_application_message(application_request, config_, request.payload);
+    if (!error.ok()) return error;
+    const auto timeout = std::chrono::milliseconds{config_.io_timeout_ms};
+    error = detail::send_frame(socket_, request, config_.max_payload_bytes, timeout);
+    if (!error.ok()) { disconnect(); return error; }
+    Frame response;
+    FrameHeader header;
+    error = detail::receive_frame(socket_, config_.max_payload_bytes, timeout, response, header);
+    if (!error.ok()) { disconnect(); return error; }
+    if (response.protocol_version != kAuthenticatedProtocolVersion || response.request_id != request_id) {
+        disconnect();
+        return {common::ErrorCode::ProtocolError, "transfer status response correlation failed"};
+    }
+    transfer::ApplicationMessage decoded;
+    error = transfer::decode_application_message(response.operation, response.payload, config_, decoded);
+    if (!error.ok()) { disconnect(); return error; }
+    if (auto* transfer_error = std::get_if<transfer::TransferError>(&decoded))
+        return {transfer_error->error_code, transfer_error->message};
+    const auto* result = std::get_if<transfer::TransferStatusResponse>(&decoded);
+    if (result == nullptr) { disconnect(); return {common::ErrorCode::ProtocolError, "unexpected transfer status response"}; }
+    if (result->transfer_id != transfer_id) {
+        disconnect();
+        return {common::ErrorCode::ProtocolError, "transfer status UUID does not match request"};
+    }
+    status = *result;
+    return {};
+}
+
 common::EngineError TcpClient::exchange(
     const Frame& request,
     const Operation expected_response,

@@ -253,7 +253,24 @@ common::EngineError TcpServer::serve_client(TcpSocket& client) {
             auto application_error = transfer::decode_application_message(
                 request.operation, request.payload, config_, application_request);
             if (application_error.ok()) {
-                application_error = transfers_.handle(application_request, application_response);
+                if (const auto* status_request = std::get_if<transfer::TransferStatusRequest>(&application_request)) {
+                    if (!config_.authenticated_service_mode) {
+                        application_error = {common::ErrorCode::ProtocolError,
+                            "TRANSFER_STATUS requires an authenticated service connection"};
+                        application_response = transfer::TransferError{application_error.code, application_error.message};
+                    } else {
+                        const auto status = transfers_.status(status_request->transfer_id);
+                        if (status) {
+                            application_response = transfer::TransferStatusResponse{status_request->transfer_id,
+                                status->state, status->file_size, status->chunk_size, status->total_chunks,
+                                status->accepted_chunks, status->last_activity_unix_ms};
+                        } else {
+                            application_response = transfer::TransferStatusResponse{status_request->transfer_id, 0, 0, 0, 0, 0, 0};
+                        }
+                    }
+                } else {
+                    application_error = transfers_.handle(application_request, application_response);
+                }
                 if (!application_error.ok() &&
                     !std::holds_alternative<transfer::ChunkAck>(application_response) &&
                     !std::holds_alternative<transfer::FinalizeTransferAck>(application_response)) {

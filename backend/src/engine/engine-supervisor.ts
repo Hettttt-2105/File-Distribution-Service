@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { spawn, type ChildProcess } from 'node:child_process';
 import path from 'node:path';
-import { EngineProtocolClient, type AuthenticatedEngineConnection } from './engine-protocol';
+import { EngineClientError, EngineProtocolClient, type AuthenticatedEngineConnection, type EngineTransferStatus } from './engine-protocol';
 
 const STARTUP_DEADLINE_MS = 10_000;
 const SHUTDOWN_DEADLINE_MS = 5_000;
@@ -27,6 +27,7 @@ export class EngineSupervisor {
   private stopRequested = false;
   private restartAttempt = 0;
   private launchPromise: Promise<boolean> | undefined;
+  private statusQuery: Promise<EngineTransferStatus> | undefined;
   private readonly protocol = new EngineProtocolClient();
 
   constructor(private readonly config: EngineSupervisorConfig,
@@ -51,6 +52,9 @@ export class EngineSupervisor {
     this.restartTimer = undefined;
     this.readiness = this.config.enabled ? 'down' : 'disabled';
     if (this.launchPromise) await withTimeout(this.launchPromise, this.deadlines.startupMs + this.deadlines.terminateGraceMs);
+    if (this.statusQuery) {
+      try { await withTimeout(this.statusQuery, 2_500); } catch { /* request failure must not block child shutdown */ }
+    }
     const child = this.child;
     if (!child) return;
     const exited = waitForExit(child);
@@ -65,6 +69,25 @@ export class EngineSupervisor {
       await withTimeout(exited, this.deadlines.terminateGraceMs);
     }
     this.child = undefined;
+  }
+
+  async getTransferStatus(transferId: string): Promise<EngineTransferStatus> {
+    const child = this.child;
+    const connection = this.connection;
+    if (this.readiness !== 'up' || !child || child.exitCode !== null || child.signalCode !== null || !connection?.connected)
+      throw new EngineClientError('ENGINE_UNAVAILABLE', 'transfer engine is unavailable');
+    if (this.statusQuery) throw new EngineClientError('REQUEST_IN_PROGRESS', 'an engine request is already in progress');
+    const query = connection.getTransferStatus(transferId);
+    this.statusQuery = query;
+    try {
+      const status = await query;
+      if (this.stopRequested || this.readiness !== 'up' || this.child !== child || this.connection !== connection ||
+          child.exitCode !== null || child.signalCode !== null)
+        throw new EngineClientError('ENGINE_UNAVAILABLE', 'engine changed while the status request was in progress');
+      return status;
+    } finally {
+      if (this.statusQuery === query) this.statusQuery = undefined;
+    }
   }
 
   private launchOnce(): Promise<boolean> {

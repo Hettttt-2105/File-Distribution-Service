@@ -1,7 +1,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import net, { type Socket, type Server } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
-import { EngineProtocolClient } from '../src/engine/engine-protocol';
+import { EngineClientError, EngineProtocolClient } from '../src/engine/engine-protocol';
 
 const liveServers: Server[] = [];
 const liveSockets = new Set<Socket>();
@@ -52,6 +52,42 @@ async function listen(handler: (socket: Socket) => void): Promise<{ server: Serv
   return { server, port: address.port };
 }
 
+const TRANSFER_ID = '123e4567-e89b-12d3-a456-426614174000';
+
+async function authenticatedStatusServer(
+  response: (socket: Socket, request: { version: number; opcode: number; id: number; payload: Buffer }) => void,
+): Promise<{ port: number; secret: Buffer }> {
+  const secret = randomBytes(32);
+  const fake = await listen((socket) => {
+    void (async () => {
+      const init = await readFrame(socket);
+      const clientNonce = init.payload;
+      const serverNonce = randomBytes(32);
+      sendFrame(socket, 6, init.id, Buffer.concat([serverNonce, proof(secret, 'relay/engine-auth/server/v2', clientNonce, serverNonce)]));
+      await readFrame(socket);
+      sendFrame(socket, 8, init.id, proof(secret, 'relay/engine-auth/complete/v2', clientNonce, serverNonce));
+      const ping = await readFrame(socket);
+      sendFrame(socket, 2, ping.id);
+      const statusRequest = await readFrame(socket);
+      response(socket, statusRequest);
+    })().catch((error: unknown) => socket.destroy(error as Error));
+  });
+  return { port: fake.port, secret };
+}
+
+function statusPayload(id: string, state: number, values?: { size?: bigint; chunk?: number; total?: bigint; accepted?: bigint; activity?: bigint }): Buffer {
+  const payload = Buffer.alloc(75);
+  payload.writeUInt16BE(36, 0); Buffer.from(id).copy(payload, 2); payload[38] = state;
+  payload.writeBigUInt64BE(values?.size ?? 0n, 39); payload.writeUInt32BE(values?.chunk ?? 0, 47);
+  payload.writeBigUInt64BE(values?.total ?? 0n, 51); payload.writeBigUInt64BE(values?.accepted ?? 0n, 59);
+  payload.writeBigUInt64BE(values?.activity ?? 0n, 67);
+  return payload;
+}
+
+function statusRequestPayload(): Buffer {
+  const payload = Buffer.alloc(38); payload.writeUInt16BE(36); Buffer.from(TRANSFER_ID).copy(payload, 2); return payload;
+}
+
 describe('engine mutual authentication protocol', () => {
   it('authenticates both directions and performs PING only after AUTH_OK', async () => {
     const secret = randomBytes(32);
@@ -87,7 +123,9 @@ describe('engine mutual authentication protocol', () => {
         socket.on('data', () => { proofSeen = true; });
       })().catch((error: unknown) => socket.destroy(error as Error));
     });
-    await expect(new EngineProtocolClient().connectAndAuthenticate(fake.port, secret)).rejects.toThrow(/authentication failed/);
+    await expect(new EngineProtocolClient().connectAndAuthenticate(fake.port, secret)).rejects.toMatchObject({
+      code: 'AUTHENTICATION_FAILED', message: expect.not.stringContaining(secret.toString('hex')),
+    });
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(proofSeen).toBe(false);
   });
@@ -122,4 +160,77 @@ describe('engine mutual authentication protocol', () => {
     await expect(new EngineProtocolClient().connectAndAuthenticate(stalled.port, randomBytes(32))).rejects.toThrow(/deadline/);
     expect(Date.now() - started).toBeLessThan(3_000);
   });
+});
+
+describe('authenticated engine status protocol', () => {
+  it('returns typed status metadata and NOT_FOUND without inventing a session', async () => {
+    const fake = await authenticatedStatusServer((socket, request) => {
+      expect(request).toMatchObject({ version: 2, opcode: 0x19, payload: statusRequestPayload() });
+      sendFrame(socket, 0x1a, request.id, statusPayload(TRANSFER_ID, 2,
+        { size: 9n, chunk: 4, total: 3n, accepted: 1n, activity: 123456n }));
+    });
+    const connection = await new EngineProtocolClient().connectAndAuthenticate(fake.port, fake.secret);
+    await expect(connection.getTransferStatus(TRANSFER_ID)).resolves.toEqual({
+      transferId: TRANSFER_ID, state: 'RECEIVING', expectedFileSize: 9n, chunkSize: 4,
+      totalChunks: 3n, acceptedChunks: 1n, lastActivityUnixMs: 123456n,
+    });
+    connection.destroy();
+
+    const missing = await authenticatedStatusServer((socket, request) => sendFrame(socket, 0x1a, request.id, statusPayload(TRANSFER_ID, 0)));
+    const missingConnection = await new EngineProtocolClient().connectAndAuthenticate(missing.port, missing.secret);
+    await expect(missingConnection.getTransferStatus(TRANSFER_ID)).resolves.toEqual({ transferId: TRANSFER_ID, state: 'NOT_FOUND' });
+    missingConnection.destroy();
+  });
+
+  it('rejects malformed fields, unknown states, unexpected opcodes, and request ID mismatches', async () => {
+    const cases: Array<(socket: Socket, request: { id: number }) => void> = [
+      (socket, request) => sendFrame(socket, 0x1a, request.id, Buffer.alloc(74)),
+      (socket, request) => sendFrame(socket, 0x1a, request.id, statusPayload(TRANSFER_ID, 9)),
+      (socket, request) => sendFrame(socket, 0x02, request.id),
+      (socket, request) => sendFrame(socket, 0x1a, request.id + 1, statusPayload(TRANSFER_ID, 0)),
+      (socket, request) => sendFrame(socket, 0x1a, request.id, statusPayload('123e4567-e89b-12d3-a456-426614174001', 0)),
+    ];
+    for (const respond of cases) {
+      const fake = await authenticatedStatusServer((socket, request) => respond(socket, request));
+      const connection = await new EngineProtocolClient().connectAndAuthenticate(fake.port, fake.secret);
+      await expect(connection.getTransferStatus(TRANSFER_ID)).rejects.toMatchObject({ code: 'PROTOCOL_ERROR' });
+      connection.destroy();
+    }
+    const engineError = await authenticatedStatusServer((socket, request) =>
+      sendFrame(socket, 0x16, request.id, Buffer.from([0, 4, 0, 0])));
+    const errorConnection = await new EngineProtocolClient().connectAndAuthenticate(engineError.port, engineError.secret);
+    await expect(errorConnection.getTransferStatus(TRANSFER_ID)).rejects.toMatchObject({ code: 'ENGINE_REPORTED_FAILURE' });
+    errorConnection.destroy();
+  });
+
+  it('rejects out-of-range fields and malformed transfer error payloads', async () => {
+    for (const response of [
+      (socket: Socket, id: number) => sendFrame(socket, 0x1a, id, statusPayload(TRANSFER_ID, 1,
+        { size: 0n, chunk: 4, total: 1n, activity: 123n })),
+      (socket: Socket, id: number) => sendFrame(socket, 0x1a, id, statusPayload(TRANSFER_ID, 2,
+        { size: 4n, chunk: 4, total: 1n, accepted: 2n, activity: 123n })),
+      (socket: Socket, id: number) => sendFrame(socket, 0x1a, id, statusPayload(TRANSFER_ID, 2,
+        { size: 8n, chunk: 4, total: 2n, accepted: 0n, activity: 123n })),
+      (socket: Socket, id: number) => sendFrame(socket, 0x16, id, Buffer.from([0, 4, 0, 2, 0])),
+    ]) {
+      const fake = await authenticatedStatusServer((socket, request) => response(socket, request.id));
+      const connection = await new EngineProtocolClient().connectAndAuthenticate(fake.port, fake.secret);
+      await expect(connection.getTransferStatus(TRANSFER_ID)).rejects.toBeInstanceOf(EngineClientError);
+      connection.destroy();
+    }
+  });
+
+  it('bounds request timeout and reports a peer closing during status receive', async () => {
+    const stalled = await authenticatedStatusServer(() => undefined);
+    const connection = await new EngineProtocolClient().connectAndAuthenticate(stalled.port, stalled.secret);
+    const pending = connection.getTransferStatus(TRANSFER_ID);
+    await expect(connection.getTransferStatus(TRANSFER_ID)).rejects.toMatchObject({ code: 'REQUEST_IN_PROGRESS' });
+    await expect(pending).rejects.toMatchObject({ code: 'REQUEST_TIMEOUT' });
+    connection.destroy();
+
+    const closed = await authenticatedStatusServer((socket) => socket.destroy());
+    const closedConnection = await new EngineProtocolClient().connectAndAuthenticate(closed.port, closed.secret);
+    await expect(closedConnection.getTransferStatus(TRANSFER_ID)).rejects.toMatchObject({ code: 'CONNECTION_CLOSED' });
+    closedConnection.destroy();
+  }, 8_000);
 });

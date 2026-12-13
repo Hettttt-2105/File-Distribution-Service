@@ -34,6 +34,12 @@ function proof(secret: Buffer, label: string, clientNonce: Buffer, serverNonce: 
   ])).digest();
 }
 
+function missingStatusPayload(transferId: string): Buffer {
+  const payload = Buffer.alloc(75);
+  payload.writeUInt16BE(36); Buffer.from(transferId).copy(payload, 2);
+  return payload;
+}
+
 function fakeChild(wrongProof: boolean, suppressReadiness: boolean, ignoreShutdown: boolean): MockEngineChild {
   const child = new EventEmitter() as MockEngineChild;
   child.stdout = new PassThrough();
@@ -94,6 +100,8 @@ function fakeChild(wrongProof: boolean, suppressReadiness: boolean, ignoreShutdo
                 send(4, message.id);
                 socket.once('end', () => emitExit(0, null));
               }
+            } else if (stage === 2 && message.opcode === 0x19 && message.payload.length === 38) {
+              send(0x1a, message.id, missingStatusPayload(message.payload.toString('ascii', 2)));
             } else {
               socket.destroy();
             }
@@ -137,17 +145,27 @@ describe('engine process supervisor', () => {
     supervisors.push(supervisor);
     expect(await supervisor.start()).toBe(true);
     expect(supervisor.status).toBe('up');
+    await expect(supervisor.getTransferStatus('123e4567-e89b-12d3-a456-426614174000')).resolves.toEqual({
+      transferId: '123e4567-e89b-12d3-a456-426614174000', state: 'NOT_FOUND',
+    });
     const first = mockState.children[0]!;
     expect(mockState.spawn.mock.calls[0]![0]).toBe(path.resolve('fake-engine.exe'));
     expect(mockState.spawn.mock.calls[0]![1]).toContain('--service');
     expect(mockState.spawn.mock.calls[0]![1]).not.toContain(first.secret.toString('hex'));
     first.kill();
     expect(supervisor.status).toBe('down');
+    await expect(supervisor.getTransferStatus('123e4567-e89b-12d3-a456-426614174000')).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
     const deadline = Date.now() + 3_000;
     while ((mockState.children.length < 2 || supervisor.status !== 'up') && Date.now() < deadline) await delay(20);
     expect(mockState.children.length).toBe(2);
     expect(supervisor.status).toBe('up');
     expect(mockState.children[1]!.secret.equals(first.secret)).toBe(false);
+    await expect(supervisor.getTransferStatus('123e4567-e89b-12d3-a456-426614174000')).resolves.toMatchObject({ state: 'NOT_FOUND' });
+    const racingQuery = supervisor.getTransferStatus('123e4567-e89b-12d3-a456-426614174000');
+    const stopping = supervisor.stop();
+    await expect(racingQuery).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });
+    await stopping;
+    expect(supervisor.status).toBe('down');
     await supervisor.stop();
     expect(supervisor.status).toBe('down');
     expect(mockState.children[1]!.exitCode).toBe(0);
@@ -155,11 +173,16 @@ describe('engine process supervisor', () => {
 
   it('fails closed when a local listener cannot prove the startup secret', async () => {
     mockState.wrongServerProof = true;
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     const supervisor = new EngineSupervisor({ enabled: true, executable: 'fake-engine.exe', storageRoot: 'C:/engine-root' });
     supervisors.push(supervisor);
-    expect(await supervisor.start()).toBe(false);
-    expect(supervisor.status).toBe('down');
-    await supervisor.stop();
+    try {
+      expect(await supervisor.start()).toBe(false);
+      expect(supervisor.status).toBe('down');
+      const startupSecret = mockState.children[0]!.secret.toString('hex');
+      expect(JSON.stringify(errorLog.mock.calls)).not.toContain(startupSecret);
+      await supervisor.stop();
+    } finally { errorLog.mockRestore(); }
   }, 5_000);
 
   it('bounds startup and forces termination when authenticated shutdown stalls', async () => {

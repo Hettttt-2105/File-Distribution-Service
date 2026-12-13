@@ -366,6 +366,9 @@ void test_application_serialization() {
         FinalizeTransferAck{kTransferId, kFileId, false, 1},
         AbortTransfer{kTransferId, kFileId},
         AbortTransferAck{kTransferId, kFileId, true},
+        TransferStatusRequest{kTransferId},
+        TransferStatusResponse{kTransferId, 0, 0, 0, 0, 0, 0},
+        TransferStatusResponse{kTransferId, 2, 9, 4, 3, 1, 123456},
         TransferError{relay::common::ErrorCode::ProtocolError, "bad message"},
         TransferError{relay::common::ErrorCode::ProtocolError, ""},
         ChunkData{kTransferId, kFileId, 0, 0,
@@ -414,6 +417,24 @@ void test_application_serialization() {
     ApplicationMessage unknown;
     check(!decode_application_message(static_cast<relay::transport::Operation>(0x7f), {}, config,
                                       unknown).ok(), "unknown application opcode is rejected");
+    std::vector<std::byte> status_payload;
+    check(encode_application_message(TransferStatusRequest{kTransferId}, config, status_payload).ok() &&
+              status_payload.size() == 38 && status_payload[0] == std::byte{0} && status_payload[1] == std::byte{36},
+          "status request encodes exactly a Big Endian length-prefixed UUID");
+    ApplicationMessage malformed_status;
+    status_payload.back() = std::byte{'!'};
+    check(!decode_application_message(relay::transport::Operation::TransferStatusRequest, status_payload, config, malformed_status).ok(),
+          "status request rejects malformed UUIDs");
+    check(!decode_application_message(relay::transport::Operation::TransferStatusResponse,
+              std::vector<std::byte>(74, std::byte{0}), config, malformed_status).ok(),
+          "status response rejects incorrect payload lengths");
+    const TransferStatusResponse safe_status{kTransferId, 2, 9, 4, 3, 1, 123456};
+    check(encode_application_message(safe_status, config, status_payload).ok() &&
+              std::string{reinterpret_cast<const char*>(status_payload.data()), status_payload.size()}.find(config.storage_root) ==
+                  std::string::npos,
+          "serialized status response contains no configured filesystem path");
+    check(!encode_application_message(TransferStatusResponse{kTransferId, 2, 8, 4, 2, 0, 123456}, config, status_payload).ok(),
+          "RECEIVING status cannot claim zero accepted chunks");
     auto bad_chunk = ChunkData{kTransferId, kFileId, 0, 0, 2, kHash, {std::byte{1}}};
     check(!encode_application_message(bad_chunk, config, out).ok(), "payload length mismatch is rejected");
     ChunkData one_chunk{kTransferId, kFileId, 0, 0, 1, kHash, {std::byte{1}}};
@@ -452,6 +473,12 @@ void test_transfer_state_and_validation() {
     BeginTransfer begin{kTransferId, kFileId, 10, 4, 3, std::nullopt};
     check(store.handle(begin, response).ok() && std::holds_alternative<BeginTransferAck>(response), "valid transfer is created");
     check(store.state(kTransferId) == TransferState::Created, "new transfer starts CREATED");
+    auto status = store.status(kTransferId);
+    check(status && status->state == static_cast<std::uint8_t>(TransferState::Created) &&
+              status->file_size == 10 && status->chunk_size == 4 && status->total_chunks == 3 &&
+              status->accepted_chunks == 0 && status->last_activity_unix_ms > 0,
+          "CREATED status reports durable metadata and no accepted chunks");
+    check(!store.status("123e4567-e89b-12d3-a456-426614174099"), "unknown status lookup returns no invented session");
     auto invalid_begin = begin; invalid_begin.chunk_size = 0;
     check(!store.handle(invalid_begin, response).ok(), "zero chunk size is rejected");
     invalid_begin = begin; invalid_begin.total_chunks = 2;
@@ -482,6 +509,9 @@ void test_transfer_state_and_validation() {
     check(!store.handle(bad_index, response).ok(), "out-of-range chunk index is rejected");
     check(store.handle(make_chunk(0, 0, 4), response).ok(), "first chunk is accepted");
     check(store.state(kTransferId) == TransferState::Receiving, "first accepted chunk enters RECEIVING");
+    status = store.status(kTransferId);
+    check(status && status->state == static_cast<std::uint8_t>(TransferState::Receiving) && status->accepted_chunks == 1,
+          "RECEIVING status reports the accepted chunk count");
     check(!store.handle(make_chunk(0, 1, 4), response).ok(), "duplicate with changed offset is rejected");
     check(!store.handle(make_chunk(0, 0, 3), response).ok(), "duplicate with changed length is rejected");
     check(store.handle(make_chunk(0, 0, 4), response).ok() && std::get<ChunkAck>(response).accepted,
@@ -489,9 +519,15 @@ void test_transfer_state_and_validation() {
     check(store.handle(make_chunk(1, 4, 4), response).ok(), "middle chunk is accepted");
     check(store.handle(make_chunk(2, 8, 2), response).ok(), "short final chunk is accepted");
     check(store.state(kTransferId) == TransferState::ReadyToFinalize, "complete transfer enters READY_TO_FINALIZE");
+    status = store.status(kTransferId);
+    check(status && status->state == static_cast<std::uint8_t>(TransferState::ReadyToFinalize) && status->accepted_chunks == 3,
+          "READY_TO_FINALIZE status reports all durable chunk receipts");
     check(store.handle(FinalizeTransfer{kTransferId, kFileId}, response).ok() && std::get<FinalizeTransferAck>(response).finalized,
           "complete transfer finalizes");
     check(store.state(kTransferId) == TransferState::Finalized, "finalized state is recorded");
+    status = store.status(kTransferId);
+    check(status && status->state == static_cast<std::uint8_t>(TransferState::Finalized) && status->accepted_chunks == 3,
+          "FINALIZED status reports all verified chunks");
     check(!store.handle(make_chunk(0, 0, 4), response).ok(), "chunk after finalization is rejected");
 
     auto second_config = config;
@@ -508,6 +544,10 @@ void test_transfer_state_and_validation() {
     check(relay::storage::sha256_bytes(original.payload, original.expected_sha256).ok(), "conflicting duplicate hash is calculated");
     check(!conflict_store.handle(original, response).ok(), "duplicate with changed expected hash is rejected");
     check(conflict_store.state(conflict_id) == TransferState::Failed, "conflicting duplicate moves transfer to FAILED");
+    const auto failed_status = conflict_store.status(conflict_id);
+    check(failed_status && failed_status->state == static_cast<std::uint8_t>(TransferState::Failed) &&
+              failed_status->accepted_chunks == 0,
+          "FAILED status omits discarded chunk receipts while retaining session metadata");
     check(!conflict_store.handle(FinalizeTransfer{conflict_id, kFileId}, response).ok(), "failed transfer cannot finalize");
 
     auto capped_config = config;
@@ -815,6 +855,28 @@ void test_authenticated_service() {
     check(unauthenticated_error.code == relay::common::ErrorCode::Disconnected,
           "genuine engine closes a PING request sent before authentication");
     unauthenticated.disconnect();
+    relay::transport::SocketRuntime unauth_status_runtime;
+    check(unauth_status_runtime.initialize().ok(), "socket runtime initializes for unauthenticated status test");
+    relay::transport::TcpSocket unauth_status_socket;
+    check(unauth_status_socket.connect("127.0.0.1", server.bound_port(), std::chrono::seconds{1}).ok(),
+          "unauthenticated status client reaches the listener");
+    relay::transfer::ApplicationMessage unauth_status_request =
+        relay::transfer::TransferStatusRequest{"123e4567-e89b-12d3-a456-426614174099"};
+    relay::transport::Frame unauth_status_frame;
+    unauth_status_frame.protocol_version = relay::transport::kAuthenticatedProtocolVersion;
+    unauth_status_frame.request_id = 80;
+    unauth_status_frame.operation = relay::transfer::opcode_for(unauth_status_request);
+    check(relay::transfer::encode_application_message(unauth_status_request, config, unauth_status_frame.payload).ok(),
+          "unauthenticated status request is well-formed");
+    std::vector<std::byte> unauth_status_bytes;
+    check(relay::transport::encode_frame(unauth_status_frame, config.max_payload_bytes, unauth_status_bytes).ok() &&
+              unauth_status_socket.send_all(unauth_status_bytes, std::chrono::seconds{1}).ok(),
+          "unauthenticated status request is sent before authentication");
+    std::array<std::byte, 1> unauth_status_reply{};
+    check(unauth_status_socket.receive_exact(unauth_status_reply, std::chrono::seconds{1}).code ==
+              relay::common::ErrorCode::Disconnected,
+          "engine rejects TRANSFER_STATUS before mutual authentication");
+    unauth_status_socket.close();
     relay::transport::AuthenticationSecret wrong_secret{};
     wrong_secret.fill(std::byte{0x5b});
     relay::transport::TcpClient impostor{client_config, wrong_secret};
@@ -869,6 +931,13 @@ void test_authenticated_service() {
     relay::transport::TcpClient authenticated{client_config, secret};
     const auto ping_error = authenticated.ping();
     check(ping_error.ok(), "correct secret completes mutual authentication and PING");
+    relay::transfer::TransferStatusResponse missing_status;
+    const auto status_error = authenticated.get_transfer_status(
+        "123e4567-e89b-12d3-a456-426614174099", missing_status, 99);
+    check(status_error.ok() && missing_status.state == 0 &&
+              missing_status.transfer_id == "123e4567-e89b-12d3-a456-426614174099",
+          "authenticated TCP status request returns a correlated NOT_FOUND response");
+    check(authenticated.ping(100).ok(), "engine remains usable after an authenticated status request");
     const auto shutdown_error = authenticated.request_shutdown();
     check(shutdown_error.ok(), "authenticated SHUTDOWN is accepted");
     authenticated.disconnect();
@@ -926,6 +995,10 @@ void test_checkpoint_recovery() {
         check(recovered.recover().ok(), "startup restores a valid checkpoint and ignores an interrupted temporary replacement");
         check(recovered.state(transfer_id) == TransferState::Receiving,
               "recovered session restores its accepted-chunk state");
+        const auto recovered_status = recovered.status(transfer_id);
+        check(recovered_status && recovered_status->state == static_cast<std::uint8_t>(TransferState::Receiving) &&
+                  recovered_status->accepted_chunks == 1,
+              "status after restart reports only recovered durable receipts");
         const auto writes_before_retry = storage.write_count;
         check(recovered.handle(make_chunk(0, 0, first), response).ok() &&
                   storage.write_count == writes_before_retry,
@@ -1564,6 +1637,28 @@ void test_tcp_integration() {
     const std::string app_file_id = "123e4567-e89b-12d3-a456-426614174011";
     auto app_error = exchange_application(BeginTransfer{app_transfer_id, app_file_id, 2, 1, 2, std::nullopt}, app_response);
     check(app_error.ok() && std::holds_alternative<BeginTransferAck>(app_response), "BEGIN_TRANSFER receives its acknowledgement");
+    app_error = exchange_application(TransferStatusRequest{app_transfer_id}, app_response);
+    check(app_error.ok() && std::holds_alternative<TransferError>(app_response) &&
+              std::get<TransferError>(app_response).error_code == relay::common::ErrorCode::ProtocolError,
+          "legacy unauthenticated TCP sessions cannot invoke transfer status");
+    relay::transport::Frame malformed_status_request;
+    malformed_status_request.request_id = 880;
+    malformed_status_request.operation = relay::transport::Operation::TransferStatusRequest;
+    malformed_status_request.payload = {std::byte{0}, std::byte{36}, std::byte{'x'}};
+    std::vector<std::byte> malformed_status_bytes;
+    check(relay::transport::encode_frame(malformed_status_request, config.max_payload_bytes, malformed_status_bytes).ok() &&
+              application_socket.send_all(malformed_status_bytes, std::chrono::seconds{1}).ok(),
+          "malformed status request reaches the TCP request handler");
+    relay::transport::Frame malformed_status_response;
+    relay::transfer::ApplicationMessage malformed_status_message;
+    const auto malformed_status_receive = receive_test_frame(
+        application_socket, config.max_payload_bytes, std::chrono::seconds{1}, malformed_status_response);
+    check(malformed_status_receive.ok() && malformed_status_response.request_id == malformed_status_request.request_id &&
+              malformed_status_response.operation == relay::transport::Operation::TransferError &&
+              relay::transfer::decode_application_message(malformed_status_response.operation,
+                  malformed_status_response.payload, config, malformed_status_message).ok() &&
+              std::holds_alternative<relay::transfer::TransferError>(malformed_status_message),
+          "malformed status request receives a bounded error and leaves the server process alive");
     for (std::uint64_t index = 0; index < 2; ++index) {
         std::vector<std::byte> bytes{std::byte{0x44}};
         std::string digest;

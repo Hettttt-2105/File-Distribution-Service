@@ -54,9 +54,9 @@ The fixed header is 14 bytes. All multibyte fields use Big Endian/network byte o
 
 The payload follows immediately. The default maximum frame payload is 1 MiB. Incoming frame lengths are validated before frame payload allocation. All multibyte application fields are Big Endian. Strings use a 16-bit byte length followed by UTF-8 bytes; chunk payloads have a 32-bit length followed by exactly that many raw bytes. No application field relies on a terminator or whitespace parsing.
 
-## Transfer protocol (Phases 4.3–4.4.1)
+## Transfer and status protocol (Phases 4.3–4.6C)
 
-Existing transport opcodes `0x01`–`0x04` remain unchanged. Application opcodes occupy `0x10`–`0x18`:
+Existing transport opcodes `0x01`–`0x04` remain unchanged. Transfer opcodes occupy `0x10`–`0x18`; the authenticated status operation uses `0x19`–`0x1A`:
 
 | Opcode | Message | Payload fields (in order) |
 |---:|---|---|
@@ -69,6 +69,16 @@ Existing transport opcodes `0x01`–`0x04` remain unchanged. Application opcodes
 | `0x16` | `TRANSFER_ERROR` | error code u16, message string |
 | `0x17` | `ABORT_TRANSFER` | transfer ID, file ID |
 | `0x18` | `ABORT_TRANSFER_ACK` | transfer ID, file ID, removed u8 |
+| `0x19` | `TRANSFER_STATUS_REQUEST` | transfer ID string (exactly 36 ASCII UUID bytes with a u16 Big Endian length prefix) |
+| `0x1A` | `TRANSFER_STATUS_RESPONSE` | transfer ID string, state u8, expected file size u64, chunk size u32, total chunks u64, accepted chunks u64, last activity Unix milliseconds u64 |
+
+`TRANSFER_STATUS_REQUEST` and `TRANSFER_STATUS_RESPONSE` are accepted only in authenticated protocol-v2 service mode. A status request contains no file path or filename. The response is exactly 75 bytes: a 2-byte string length, 36 UUID bytes, a 1-byte state, then 8+4+8+8+8 bytes of Big Endian integer fields. State values are `0 NOT_FOUND`, `1 CREATED`, `2 RECEIVING`, `3 READY_TO_FINALIZE`, `4 FINALIZED`, and `5 FAILED`. `NOT_FOUND` echoes the requested UUID and sets all metadata fields to zero. Other states include only validated metadata; no paths, checkpoint names, secrets, or raw internal errors are returned. Unknown UUIDs do not create sessions.
+
+The status lookup is read-only and uses the session state restored from the durable checkpoint or updated after durable writes. It therefore reports process-recoverable state after engine restart; it does not make a stronger OS-crash or power-loss guarantee than the checkpoint subsystem. The accepted-chunk count reflects checkpointed receipts; `FINALIZED` reports all chunks as accepted after whole-file verification, and `FAILED` reports zero because failed-session receipts are discarded. `CREATED` and `RECEIVING` can accept more chunks; `READY_TO_FINALIZE` is complete for chunk ingestion but can still transition through finalization. `FINALIZED` and `FAILED` are terminal transfer states; a failed session can remain visible while durable cleanup retries, then be removed. The activity timestamp is the persisted session timestamp in Unix milliseconds. The current session/checkpoint model has no stable safe failure-reason classification, so the response omits one. A status lookup does not trigger cleanup or change inactivity state.
+
+The Node `EngineProtocolClient` reuses the protocol-v2 mutual-authentication handshake and keeps one authenticated connection on the supervisor-owned child. It validates request UUIDs, response framing/opcode/request ID, fixed payload length, state values, geometry, counters and timestamp ranges. It permits one in-flight operation on the synchronous engine connection; concurrent requests receive `REQUEST_IN_PROGRESS` instead of being queued. Request I/O has a two-second deadline. Any failed or malformed request destroys that connection. `EngineSupervisor` owns the child lifecycle, exposes `getTransferStatus(transferId)`, rejects status calls while down/restarting, and prevents a response from being reported as successful if shutdown or process replacement overlaps the request. It does not retry a status request against another process.
+
+Node-side error classes include engine unavailable, authentication failed during startup, request timeout, closed connection, protocol error, engine-reported failure, and request in progress. A missing transfer is represented by the typed `NOT_FOUND` status result rather than an engine error. No public HTTP status endpoint or upload orchestration is added by this protocol phase.
 
 Transfer and file IDs must be canonical 36-character UUID text. SHA-256 fields must be 64 hexadecimal characters; chunk payload digests are computed and checked before writing and again against stored bytes for duplicate retries. The optional whole-file digest is computed and compared at finalization when supplied. Empty files are not supported; file size and chunk count must be positive. Chunk count must equal `ceil(file_size / chunk_size)`. Chunk indices are zero-based, and offset is `index * chunk_size`; only the last chunk may be shorter.
 
@@ -190,5 +200,5 @@ CTest registers unit tests for framing, application serialization, Big Endian fi
 - Timeout is applied to each complete frame read/write, not as an overall multi-frame session deadline.
 - Recovery fails closed for malformed checkpoints, missing active staging files, unexpected staging files, and configured quota overflow. Finalized files remain in the staging tree and are not published or automatically removed.
 - Windows ACL hardening protects storage from other user identities but does not close the path race against same-account processes or administrators; place the dedicated root beneath a private parent directory. The code does not use undocumented NT handle-relative APIs.
-- No bounded parallel worker pool or transfer-operation integration with Node.js.
+- No bounded parallel worker pool or Node upload-operation integration; Phase 4.6C status lookup is the only transfer operation exposed to Node.
 - Linux implementation is kept portable in source but has not been verified by a Linux build in this milestone.

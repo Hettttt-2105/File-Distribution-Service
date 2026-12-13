@@ -31,6 +31,15 @@ struct TransferSession {
     bool expiry_checkpoint_pending{false};
 };
 
+struct TransferStatus {
+    std::uint8_t state{};
+    std::uint64_t file_size{};
+    std::uint32_t chunk_size{};
+    std::uint64_t total_chunks{};
+    std::uint64_t accepted_chunks{};
+    std::uint64_t last_activity_unix_ms{};
+};
+
 class TransferSessionStore {
 public:
     explicit TransferSessionStore(engine::EngineConfig config = {}, storage::IStorage* storage = nullptr);
@@ -38,6 +47,7 @@ public:
     [[nodiscard]] common::EngineError cleanup_inactive();
     [[nodiscard]] common::EngineError recover();
     [[nodiscard]] std::optional<TransferState> state(std::string_view transfer_id) const;
+    [[nodiscard]] std::optional<TransferStatus> status(std::string_view transfer_id) const;
 private:
     [[nodiscard]] common::EngineError cleanup_inactive_locked(std::chrono::steady_clock::time_point now);
     [[nodiscard]] common::EngineError persist_locked(const TransferSession& session);

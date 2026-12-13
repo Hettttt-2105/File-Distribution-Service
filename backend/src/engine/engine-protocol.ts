@@ -8,6 +8,21 @@ const IO_DEADLINE_MS = 2_000;
 const MAX_BUFFERED_FRAME_BYTES = 1_048_576 + HEADER_SIZE;
 const CONTEXT = Buffer.from('relay-loopback-tcp', 'utf8');
 
+export type EngineTransferStatus =
+  | { readonly transferId: string; readonly state: 'NOT_FOUND' }
+  | { readonly transferId: string; readonly state: 'CREATED' | 'RECEIVING' | 'READY_TO_FINALIZE' | 'FINALIZED' | 'FAILED';
+      readonly expectedFileSize: bigint; readonly chunkSize: number; readonly totalChunks: bigint;
+      readonly acceptedChunks: bigint; readonly lastActivityUnixMs: bigint };
+
+export type EngineClientErrorCode = 'ENGINE_UNAVAILABLE' | 'AUTHENTICATION_FAILED' | 'REQUEST_TIMEOUT' |
+  'CONNECTION_CLOSED' | 'PROTOCOL_ERROR' | 'ENGINE_REPORTED_FAILURE' | 'REQUEST_IN_PROGRESS';
+
+export class EngineClientError extends Error {
+  constructor(readonly code: EngineClientErrorCode, message: string) { super(message); this.name = 'EngineClientError'; }
+}
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 class ByteReader {
   private buffered = Buffer.alloc(0);
   private ended = false;
@@ -121,7 +136,17 @@ export class EngineProtocolClient {
       return connection;
     } catch (error) {
       socket.destroy();
-      throw error;
+      if (error instanceof EngineClientError) throw error;
+      const message = error instanceof Error ? error.message : '';
+      const code: EngineClientErrorCode = /replay|malformed|out.of.order/i.test(message) ? 'PROTOCOL_ERROR' :
+        /authentication|proof/i.test(message) ? 'AUTHENTICATION_FAILED' :
+        /deadline/i.test(message) ? 'REQUEST_TIMEOUT' :
+        /disconnect|closed|socket|reset|pipe/i.test(message) ? 'CONNECTION_CLOSED' : 'PROTOCOL_ERROR';
+      throw new EngineClientError(code, code === 'AUTHENTICATION_FAILED' ? 'engine mutual authentication failed' :
+        code === 'REQUEST_TIMEOUT' ? 'engine authentication deadline expired' :
+        code === 'CONNECTION_CLOSED' ? 'engine connection closed during authentication' :
+        /replay/i.test(message) ? 'engine authentication replay rejected' :
+        'engine authentication protocol failed (malformed or out-of-order response)');
     }
   }
 }
@@ -137,13 +162,33 @@ async function readFrame(reader: ByteReader, deadline: number): Promise<{version
 
 export class AuthenticatedEngineConnection {
   private requestId = 1;
+  private busy = false;
   constructor(private readonly socket: Socket, private readonly reader: ByteReader) {}
 
   async ping(): Promise<void> { await this.exchange(0x01, 0x02); }
 
   async shutdown(): Promise<void> {
-    await this.exchange(0x04, 0x04);
-    this.socket.end();
+    await this.withExclusive(async () => {
+      await this.exchange(0x04, 0x04);
+      this.socket.end();
+    });
+  }
+
+  async getTransferStatus(transferId: string): Promise<EngineTransferStatus> {
+    if (!UUID_PATTERN.test(transferId)) throw new EngineClientError('PROTOCOL_ERROR', 'transfer ID must be a UUID');
+    const normalizedId = transferId.toLowerCase();
+    return this.withExclusive(async () => {
+      const payload = Buffer.alloc(38);
+      payload.writeUInt16BE(36, 0);
+      Buffer.from(normalizedId, 'ascii').copy(payload, 2);
+      const response = await this.exchange(0x19, undefined, payload);
+      if (response.opcode === 0x16) {
+        decodeTransferError(response.payload);
+        throw new EngineClientError('ENGINE_REPORTED_FAILURE', 'engine rejected the transfer status request');
+      }
+      if (response.opcode !== 0x1a) throw new EngineClientError('PROTOCOL_ERROR', 'unexpected engine response opcode');
+      return decodeTransferStatus(response.payload, normalizedId);
+    });
   }
 
   destroy(): void { this.socket.destroy(); }
@@ -153,13 +198,66 @@ export class AuthenticatedEngineConnection {
     this.socket.once('close', callback);
   }
 
-  private async exchange(opcode: number, expected: number): Promise<void> {
-    if (!this.connected) throw new Error('authenticated engine connection is closed');
+  private async exchange(opcode: number, expected: number | undefined, payload = Buffer.alloc(0)):
+    Promise<{ opcode: number; payload: Buffer }> {
+    if (!this.connected) throw new EngineClientError('CONNECTION_CLOSED', 'authenticated engine connection is closed');
     const id = this.requestId++ >>> 0;
     const deadline = Date.now() + IO_DEADLINE_MS;
-    await write(this.socket, frame(opcode, id), deadline);
+    await write(this.socket, frame(opcode, id, payload), deadline);
     const response = await readFrame(this.reader, deadline);
-    if (response.version !== VERSION || response.requestId !== id || response.opcode !== expected || response.payload.length !== 0)
-      throw new Error('unexpected engine response');
+    if (response.version !== VERSION || response.requestId !== id || (expected !== undefined && response.opcode !== expected) ||
+        (expected !== undefined && response.payload.length !== 0))
+      throw new EngineClientError('PROTOCOL_ERROR', 'unexpected engine response or request ID');
+    return response;
   }
+
+  private async withExclusive<T>(action: () => Promise<T>): Promise<T> {
+    if (this.busy) throw new EngineClientError('REQUEST_IN_PROGRESS', 'an engine request is already in progress');
+    this.busy = true;
+    try { return await action(); }
+    catch (error) {
+      this.socket.destroy();
+      if (error instanceof EngineClientError) throw error;
+      const message = error instanceof Error ? error.message : '';
+      const code: EngineClientErrorCode = /deadline/i.test(message) ? 'REQUEST_TIMEOUT' :
+        /disconnect|closed|socket|reset|pipe/i.test(message) ? 'CONNECTION_CLOSED' : 'PROTOCOL_ERROR';
+      throw new EngineClientError(code, code === 'REQUEST_TIMEOUT' ? 'engine request deadline expired' :
+        code === 'CONNECTION_CLOSED' ? 'engine connection closed during request' : 'engine protocol request failed');
+    } finally { this.busy = false; }
+  }
+}
+
+function decodeTransferStatus(payload: Buffer, expectedId: string): EngineTransferStatus {
+  if (payload.length !== 75 || payload.readUInt16BE(0) !== 36) throw new EngineClientError('PROTOCOL_ERROR', 'malformed transfer status response');
+  const transferId = payload.toString('ascii', 2, 38);
+  if (transferId.toLowerCase() !== expectedId || !UUID_PATTERN.test(transferId))
+    throw new EngineClientError('PROTOCOL_ERROR', 'transfer status UUID mismatch');
+  const code = payload[38]!;
+  if (code === 0) {
+    if (!payload.subarray(39).equals(Buffer.alloc(36))) throw new EngineClientError('PROTOCOL_ERROR', 'NOT_FOUND response contains metadata');
+    return { transferId, state: 'NOT_FOUND' };
+  }
+  const names = ['', 'CREATED', 'RECEIVING', 'READY_TO_FINALIZE', 'FINALIZED', 'FAILED'] as const;
+  const state = names[code];
+  const expectedFileSize = payload.readBigUInt64BE(39);
+  const chunkSize = payload.readUInt32BE(47);
+  const totalChunks = payload.readBigUInt64BE(51);
+  const acceptedChunks = payload.readBigUInt64BE(59);
+  if (!state) throw new EngineClientError('PROTOCOL_ERROR', 'unknown transfer state');
+  const lastActivityUnixMs = payload.readBigUInt64BE(67);
+  if (expectedFileSize === 0n || chunkSize === 0 || totalChunks === 0n || acceptedChunks > totalChunks || lastActivityUnixMs === 0n ||
+      (expectedFileSize - 1n) / BigInt(chunkSize) + 1n !== totalChunks ||
+      (state === 'CREATED' && acceptedChunks !== 0n) ||
+      (state === 'RECEIVING' && (acceptedChunks === 0n || acceptedChunks >= totalChunks)) ||
+      ((state === 'READY_TO_FINALIZE' || state === 'FINALIZED') && acceptedChunks !== totalChunks) ||
+      (state === 'FAILED' && acceptedChunks !== 0n))
+    throw new EngineClientError('PROTOCOL_ERROR', 'transfer status fields are outside valid ranges');
+  return { transferId, state, expectedFileSize, chunkSize, totalChunks, acceptedChunks, lastActivityUnixMs };
+}
+
+function decodeTransferError(payload: Buffer): { code: number } {
+  const code = payload.length >= 2 ? payload.readUInt16BE(0) : 0;
+  if (payload.length < 4 || code < 1 || code > 12 || payload.readUInt16BE(2) !== payload.length - 4)
+    throw new EngineClientError('PROTOCOL_ERROR', 'malformed engine error response');
+  return { code };
 }

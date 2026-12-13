@@ -24,6 +24,8 @@ enum class Operation : std::uint8_t {
     TransferError = 0x16,
     AbortTransfer = 0x17,
     AbortTransferAck = 0x18,
+    TransferStatusRequest = 0x19,
+    TransferStatusResponse = 0x1A,
     AuthInit = 0x05,
     AuthChallenge = 0x06,
     AuthProof = 0x07,

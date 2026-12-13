@@ -596,4 +596,15 @@ std::optional<TransferState> TransferSessionStore::state(const std::string_view 
     return found->second.state;
 }
 
+std::optional<TransferStatus> TransferSessionStore::status(const std::string_view transfer_id) const {
+    std::lock_guard lock{mutex_};
+    const auto found = sessions_.find(std::string{transfer_id});
+    if (found == sessions_.end()) return std::nullopt;
+    const auto& session = found->second;
+    std::uint64_t accepted = static_cast<std::uint64_t>(session.accepted_chunks.size());
+    if (session.state == TransferState::Finalized) accepted = session.total_chunks;
+    return TransferStatus{static_cast<std::uint8_t>(session.state), session.file_size, session.chunk_size,
+        session.total_chunks, accepted, unix_milliseconds(session.last_activity_at)};
+}
+
 } // namespace relay::transfer

@@ -120,6 +120,8 @@ transport::Operation opcode_for(const ApplicationMessage& message) noexcept {
         if constexpr (std::is_same_v<T, FinalizeTransferAck>) return transport::Operation::FinalizeTransferAck;
         if constexpr (std::is_same_v<T, AbortTransfer>) return transport::Operation::AbortTransfer;
         if constexpr (std::is_same_v<T, AbortTransferAck>) return transport::Operation::AbortTransferAck;
+        if constexpr (std::is_same_v<T, TransferStatusRequest>) return transport::Operation::TransferStatusRequest;
+        if constexpr (std::is_same_v<T, TransferStatusResponse>) return transport::Operation::TransferStatusResponse;
         return transport::Operation::TransferError;
     }, message);
 }
@@ -150,6 +152,30 @@ common::EngineError encode_application_message(const ApplicationMessage& message
             auto ids = require_ids(value.transfer_id, value.file_id); if (!ids.ok()) return ids;
             if ((value.accepted && value.error_code != common::ErrorCode::None) || (!value.accepted && !valid_error(value.error_code))) return invalid("invalid chunk acknowledgement status");
             out.string(value.transfer_id); out.string(value.file_id); out.u64(value.chunk_index); out.u8(value.accepted ? 1 : 0); out.u16(static_cast<std::uint16_t>(value.error_code));
+        } else if constexpr (std::is_same_v<T, TransferStatusRequest>) {
+            if (!valid_identifier(value.transfer_id)) return invalid("transfer ID must be a canonical UUID string");
+            out.string(value.transfer_id);
+        } else if constexpr (std::is_same_v<T, TransferStatusResponse>) {
+            if (!valid_identifier(value.transfer_id) || value.state > 5) return invalid("invalid transfer status fields");
+            if (value.state == 0) {
+                if (value.expected_file_size || value.chunk_size || value.total_chunks || value.accepted_chunks || value.last_activity_unix_ms)
+                    return invalid("NOT_FOUND status must not contain session metadata");
+            } else {
+                if (value.expected_file_size == 0 || value.expected_file_size > config.max_file_bytes ||
+                    value.chunk_size == 0 || value.chunk_size > config.max_chunk_bytes || value.total_chunks == 0 ||
+                    value.total_chunks > config.max_chunks_per_transfer ||
+                    (value.expected_file_size - 1) / value.chunk_size + 1 != value.total_chunks ||
+                    value.accepted_chunks > value.total_chunks || value.last_activity_unix_ms == 0)
+                    return invalid("invalid transfer status metadata");
+                if ((value.state == 1 && value.accepted_chunks != 0) ||
+                    (value.state == 2 && (value.accepted_chunks == 0 || value.accepted_chunks >= value.total_chunks)) ||
+                    ((value.state == 3 || value.state == 4) && value.accepted_chunks != value.total_chunks) ||
+                    (value.state == 5 && value.accepted_chunks != 0))
+                    return invalid("transfer status state conflicts with accepted chunk count");
+            }
+            out.string(value.transfer_id); out.u8(value.state); out.u64(value.expected_file_size);
+            out.u32(value.chunk_size); out.u64(value.total_chunks); out.u64(value.accepted_chunks);
+            out.u64(value.last_activity_unix_ms);
         } else if constexpr (std::is_same_v<T, FinalizeTransfer> || std::is_same_v<T, FinalizeTransferAck> ||
                              std::is_same_v<T, AbortTransfer> || std::is_same_v<T, AbortTransferAck>) {
             auto ids = require_ids(value.transfer_id, value.file_id); if (!ids.ok()) return ids;
@@ -187,6 +213,20 @@ common::EngineError decode_application_message(transport::Operation opcode, std:
     auto ids = [&]() { return in.string(transfer, 36) && in.string(file, 36) && valid_identifier(transfer) && valid_identifier(file); };
     common::EngineError result;
     switch (opcode) {
+    case transport::Operation::TransferStatusRequest: {
+        TransferStatusRequest v;
+        if (!in.string(v.transfer_id, 36) || !valid_identifier(v.transfer_id)) return invalid("malformed TRANSFER_STATUS_REQUEST UUID");
+        decoded_message=std::move(v); break;
+    }
+    case transport::Operation::TransferStatusResponse: {
+        TransferStatusResponse v;
+        if (!in.string(v.transfer_id, 36) || !valid_identifier(v.transfer_id) || !in.u8(v.state) ||
+            !in.u64(v.expected_file_size) || !in.u32(v.chunk_size) || !in.u64(v.total_chunks) ||
+            !in.u64(v.accepted_chunks) || !in.u64(v.last_activity_unix_ms)) return invalid("malformed TRANSFER_STATUS_RESPONSE");
+        ApplicationMessage candidate = v; std::vector<std::byte> check;
+        result = encode_application_message(candidate, config, check); if (!result.ok()) return result;
+        decoded_message=std::move(v); break;
+    }
     case transport::Operation::BeginTransfer: {
         BeginTransfer v; std::uint8_t has_hash{}; std::string hash;
         if (!ids() || !in.u64(v.file_size) || !in.u32(v.chunk_size) || !in.u64(v.total_chunks) || !in.u8(has_hash) || has_hash > 1 || (has_hash && !in.string(hash, 64))) return invalid("truncated or malformed BEGIN_TRANSFER");

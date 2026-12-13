@@ -31,10 +31,22 @@ struct FinalizeTransfer { std::string transfer_id, file_id; };
 struct FinalizeTransferAck { std::string transfer_id, file_id; bool finalized{}; std::uint64_t missing_chunk_count{}; };
 struct AbortTransfer { std::string transfer_id, file_id; };
 struct AbortTransferAck { std::string transfer_id, file_id; bool removed{}; };
+struct TransferStatusRequest { std::string transfer_id; };
+// State 0 is reserved for NOT_FOUND and is never persisted in a session checkpoint.
+struct TransferStatusResponse {
+    std::string transfer_id;
+    std::uint8_t state{};
+    std::uint64_t expected_file_size{};
+    std::uint32_t chunk_size{};
+    std::uint64_t total_chunks{};
+    std::uint64_t accepted_chunks{};
+    std::uint64_t last_activity_unix_ms{};
+};
 struct TransferError { common::ErrorCode error_code{common::ErrorCode::ProtocolError}; std::string message; };
 
 using ApplicationMessage = std::variant<BeginTransfer, BeginTransferAck, ChunkData, ChunkAck,
-                                        FinalizeTransfer, FinalizeTransferAck, AbortTransfer, AbortTransferAck, TransferError>;
+                                        FinalizeTransfer, FinalizeTransferAck, AbortTransfer, AbortTransferAck,
+                                        TransferStatusRequest, TransferStatusResponse, TransferError>;
 
 [[nodiscard]] transport::Operation opcode_for(const ApplicationMessage& message) noexcept;
 [[nodiscard]] common::EngineError encode_application_message(

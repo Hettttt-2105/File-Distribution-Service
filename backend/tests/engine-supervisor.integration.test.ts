@@ -25,6 +25,9 @@ describe('authenticated C++ engine process lifecycle', () => {
     supervisors.push(first);
     expect(await first.start()).toBe(true);
     expect(first.status).toBe('up');
+    const missingStatus = await first.getTransferStatus('123e4567-e89b-12d3-a456-426614174099');
+    expect(missingStatus).toEqual({ transferId: '123e4567-e89b-12d3-a456-426614174099', state: 'NOT_FOUND' });
+    expect(first.status).toBe('up');
     await expect(fs.stat(path.join(sharedRoot, '.relay-engine.lock'))).resolves.toBeDefined();
 
     const duplicate = new EngineSupervisor({ enabled: true, executable: candidate, storageRoot: sharedRoot });
