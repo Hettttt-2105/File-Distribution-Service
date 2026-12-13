@@ -170,13 +170,55 @@ export class LocalStorageAdapter implements StorageAdapter {
     return 'available';
   }
 
+  async verifyFile(storageKey: string, expectedSize: number, expectedSha256: string): Promise<'available' | 'missing' | 'invalid'> {
+    if (!/^[a-f0-9]{64}$/i.test(expectedSha256)) return 'invalid';
+    const state = await this.checkFile(storageKey, expectedSize);
+    if (state !== 'available') return state;
+    let handle: Awaited<ReturnType<typeof open>> | undefined;
+    try {
+      const filePath = await this.resolveSafeFilePath(storageKey);
+      const before = await lstat(filePath);
+      if (!before.isFile() || before.isSymbolicLink()) return 'invalid';
+      handle = await open(filePath, 'r');
+      const opened = await handle.stat();
+      const sameFile = before.ino === opened.ino && (process.platform === 'win32' || before.dev === opened.dev);
+      if (!opened.isFile() || opened.size !== expectedSize || !sameFile)
+        return 'invalid';
+      const hash = createHash('sha256');
+      let sizeBytes = 0;
+      for await (const chunk of handle.createReadStream({ autoClose: false })) {
+        const bytes = chunk as Buffer;
+        sizeBytes += bytes.length;
+        hash.update(bytes);
+      }
+      const after = await handle.stat();
+      const pathAfter = await lstat(filePath);
+      const pathStillMatches = pathAfter.isFile() && !pathAfter.isSymbolicLink() &&
+        pathAfter.ino === after.ino && (process.platform === 'win32' || pathAfter.dev === after.dev);
+      return sizeBytes === expectedSize && after.size === expectedSize &&
+        after.dev === opened.dev && after.ino === opened.ino && pathStillMatches && hash.digest('hex') === expectedSha256.toLowerCase()
+        ? 'available' : 'invalid';
+    } catch (error) {
+      if (this.isNotFound(error)) return 'missing';
+      throw error;
+    } finally {
+      await handle?.close().catch(() => undefined);
+    }
+  }
+
   async openReadStream(storageKey: string, expectedSize: number, range?: ReadRange) {
     const filePath = await this.resolveSafeFilePath(storageKey);
     let handle;
     try {
+      const before = await lstat(filePath);
+      if (!before.isFile() || before.isSymbolicLink()) this.throwUnavailable();
       handle = await open(filePath, 'r');
       const info = await handle.stat();
-      if (!info.isFile() || info.size !== expectedSize) this.throwUnavailable();
+      const after = await lstat(filePath);
+      const samePath = after.isFile() && !after.isSymbolicLink() && after.ino === info.ino &&
+        (process.platform === 'win32' || after.dev === info.dev);
+      if (!info.isFile() || info.size !== expectedSize || before.ino !== info.ino ||
+          (process.platform !== 'win32' && before.dev !== info.dev) || !samePath) this.throwUnavailable();
       const options = range
         ? { autoClose: true, start: range.start, end: range.end }
         : { autoClose: true };
@@ -232,8 +274,16 @@ export class LocalStorageAdapter implements StorageAdapter {
   private async storageDirectory(name: 'tmp' | 'final', create: false): Promise<string | null>;
   private async storageDirectory(name: 'tmp' | 'final', create: boolean): Promise<string | null> {
     try {
-      if (create) await mkdir(this.rootDirectory, { recursive: true, mode: 0o700 });
-      const realRoot = await realpath(this.rootDirectory);
+      const configuredRoot = path.resolve(this.rootDirectory);
+      if (create) await mkdir(configuredRoot, { recursive: true, mode: 0o700 });
+      const rootEntry = await lstat(configuredRoot);
+      if (!rootEntry.isDirectory() || rootEntry.isSymbolicLink()) throw new Error('Relay storage root is unsafe');
+      const realRoot = await realpath(configuredRoot);
+      const normalizedPath = (value: string): string => {
+        const resolved = path.resolve(value);
+        return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+      };
+      if (normalizedPath(realRoot) !== normalizedPath(configuredRoot)) throw new Error('Relay storage root resolves through a link');
       const candidate = path.join(realRoot, name);
       try {
         await lstat(candidate);

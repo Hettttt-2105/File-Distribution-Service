@@ -1,10 +1,14 @@
 import type { StorageAdapter } from '../../storage/storage.interface';
 import type { CleanupRepository, CleanupSession, CleanupStorageRecord } from './cleanup.repository';
+import type { EngineSupervisor, EngineUploadLease } from '../../engine/engine-supervisor';
+import type { EnginePublicationService } from '../transfers/engine-publication.service';
 
 export interface CleanupWorkerOptions {
   readonly intervalMs: number;
   readonly incompleteUploadTimeoutMs: number;
   readonly batchSize?: number;
+  readonly engine?: Pick<EngineSupervisor, 'acquireUploadLease'>;
+  readonly publication?: Pick<EnginePublicationService, 'exportArtifact'>;
 }
 
 export interface CleanupSummary {
@@ -64,6 +68,13 @@ export class CleanupWorker {
     try {
       const lockResult = await this.repository.withCleanupLock(async (session) => {
         const handledKeys = new Set<string>();
+        const protectedKeys = new Set<string>();
+        let engineLeaseBusy = false;
+        const acquireEngineLease = (): EngineUploadLease | undefined => {
+          if (!this.options.engine) return undefined;
+          try { return this.options.engine.acquireUploadLease(); }
+          catch { engineLeaseBusy = true; return undefined; }
+        };
         const cutoff = new Date(Date.now() - this.options.incompleteUploadTimeoutMs);
 
         const recovered = await session.recoverStaleTransfers(cutoff);
@@ -81,18 +92,36 @@ export class CleanupWorker {
           const expiredIds = await session.listExpiredTransfers(batchSize, afterId);
           counts.scanned += expiredIds.length;
           for (const transferId of expiredIds) {
+            let lease: EngineUploadLease | undefined;
             try {
-              const keys = await session.getExpiredStorageKeys(transferId);
+              const record = await session.getExpiredCleanupRecord(transferId);
+              if (!record) continue;
+              if (record.engineReleasePending) {
+                if (record.storageKey) protectedKeys.add(record.storageKey);
+                if (!record.fileId || !(lease = acquireEngineLease())) { counts.skipped += 1; continue; }
+                await session.markEngineReleasePending(transferId, record.fileId);
+                const status = await lease.status(transferId);
+                if (status.state !== 'FINALIZED' && status.state !== 'NOT_FOUND') { counts.skipped += 1; continue; }
+              }
+              const keys = record.storageKey ? [record.storageKey] : await session.getExpiredStorageKeys(transferId);
               let allRemoved = true;
               for (const key of keys) {
                 if (await this.deleteStorageKey(key, counts)) handledKeys.add(key);
                 else allRemoved = false;
               }
               if (!allRemoved) continue;
+              if (record.engineReleasePending) {
+                const status = await lease!.status(transferId);
+                if (status.state === 'FINALIZED') await lease!.releaseFinalized(transferId, record.fileId!);
+                else if (status.state !== 'NOT_FOUND') { counts.skipped += 1; continue; }
+                await session.clearEngineReleasePending(transferId, record.fileId!);
+              }
               if (await session.deleteExpiredTransfer(transferId)) counts.deleted += 1;
             } catch (error) {
               counts.failed += 1;
               console.error('[cleanup] Expired transfer cleanup failed', errorCode(error));
+            } finally {
+              lease?.release();
             }
           }
           const lastId = expiredIds.at(-1);
@@ -103,7 +132,6 @@ export class CleanupWorker {
         // A failed query here aborts this pass before any filesystem orphan sweep.
         const records = await session.listStorageRecords();
         counts.scanned += records.length;
-        const protectedKeys = new Set<string>();
         const now = Date.now();
 
         for (const record of records) {
@@ -121,8 +149,42 @@ export class CleanupWorker {
 
           const expired = isExpired(record, now);
           if (record.transferStatus === 'ENGINE_READY' || record.transferStatus === 'EXPORTING') {
-            // This key is a reserved application key; the actual staged artifact is engine-owned.
+            // Do not let an orphan sweep remove a verified application copy while the DB is private.
             protectedKeys.add(record.storageKey);
+            if (expired || !this.options.engine || !this.options.publication || !record.fileId ||
+                !Number.isSafeInteger(record.sizeBytes) || record.sizeBytes === null || record.sizeBytes <= 0 ||
+                !record.sha256 || !/^[a-f0-9]{64}$/i.test(record.sha256)) continue;
+            const lease = acquireEngineLease();
+            if (!lease) continue;
+            try {
+              const status = await lease.status(record.transferId);
+              if (status.state !== 'FINALIZED' && status.state !== 'NOT_FOUND') {
+                counts.skipped += 1;
+                continue;
+              }
+              await session.markEngineReleasePending(record.transferId, record.fileId);
+              const applicationFile = await this.storage.verifyFile(record.storageKey, record.sizeBytes, record.sha256);
+              if (applicationFile !== 'available' && status.state === 'FINALIZED') {
+                await this.options.publication.exportArtifact({ transferId: record.transferId, fileId: record.fileId,
+                  originalName: record.originalName ?? '', storageKey: record.storageKey,
+                  mimeType: record.mimeType ?? 'application/octet-stream', sizeBytes: record.sizeBytes, sha256: record.sha256 }, lease);
+              } else if (applicationFile !== 'available' && status.state !== 'FINALIZED') {
+                counts.failed += 1;
+                console.error('[cleanup] Engine artifact and verified application copy are unavailable', 'ENGINE_ARTIFACT_MISSING');
+                continue;
+              }
+              const verified = await this.storage.verifyFile(record.storageKey, record.sizeBytes, record.sha256);
+              if (verified !== 'available') { counts.failed += 1; continue; }
+              const promoted = await session.markRecoveredEnginePublicationReady(record);
+              if (!promoted) { counts.skipped += 1; continue; }
+              if (status.state === 'FINALIZED') await lease.releaseFinalized(record.transferId, record.fileId);
+              if (status.state === 'FINALIZED' || status.state === 'NOT_FOUND')
+                await session.clearEngineReleasePending(record.transferId, record.fileId);
+              counts.recovered += 1;
+            } catch (error) {
+              counts.failed += 1;
+              console.error('[cleanup] Engine publication reconciliation failed', errorCode(error));
+            } finally { lease.release(); }
             continue;
           }
           if (record.transferStatus === 'UPLOADING' || record.transferStatus === 'VERIFYING') {
@@ -133,14 +195,78 @@ export class CleanupWorker {
           }
 
           if (record.transferStatus === 'READY' && !expired) {
+            if (record.engineReleasePending && (!record.sha256 || !/^[a-f0-9]{64}$/i.test(record.sha256) ||
+                !Number.isSafeInteger(record.sizeBytes) || record.sizeBytes === null || record.sizeBytes <= 0)) {
+              protectedKeys.add(record.storageKey);
+              counts.failed += 1;
+              console.error('[cleanup] READY engine-backed metadata is invalid', 'TRANSFER_METADATA_INVALID');
+              continue;
+            }
             if (record.fileStatus !== 'COMPLETED' || record.sizeBytes === null) {
+              if (record.engineReleasePending) {
+                protectedKeys.add(record.storageKey);
+                counts.failed += 1;
+                console.error('[cleanup] READY engine-backed metadata is inconsistent', 'TRANSFER_METADATA_INVALID');
+                continue;
+              }
               await this.markUnavailableAndDelete(session, record, handledKeys, protectedKeys, counts);
               continue;
             }
             try {
-              const state = await this.storage.checkFile(record.storageKey, record.sizeBytes);
+              const state = record.engineReleasePending && record.sha256
+                ? await this.storage.verifyFile(record.storageKey, record.sizeBytes, record.sha256)
+                : await this.storage.checkFile(record.storageKey, record.sizeBytes);
               if (state === 'available') {
                 protectedKeys.add(record.storageKey);
+                if (record.engineReleasePending && record.fileId) {
+                  const lease = acquireEngineLease();
+                  if (lease) {
+                    try {
+                      await session.markEngineReleasePending(record.transferId, record.fileId);
+                      const engine = await lease.status(record.transferId);
+                      if (engine.state === 'FINALIZED') await lease.releaseFinalized(record.transferId, record.fileId);
+                      if (engine.state === 'FINALIZED' || engine.state === 'NOT_FOUND')
+                        await session.clearEngineReleasePending(record.transferId, record.fileId);
+                    } catch (error) {
+                      counts.failed += 1;
+                      console.error('[cleanup] READY engine artifact release retry failed', errorCode(error));
+                    } finally { lease.release(); }
+                  }
+                }
+              } else if (record.engineReleasePending && record.fileId && record.sha256 &&
+                  Number.isSafeInteger(record.sizeBytes) && record.sizeBytes > 0 && this.options.engine && this.options.publication) {
+                const lease = acquireEngineLease();
+                if (!lease) { protectedKeys.add(record.storageKey); continue; }
+                try {
+                  const engine = await lease.status(record.transferId);
+                  if (engine.state === 'NOT_FOUND') {
+                    await session.markReadyTransferUnavailable(record.transferId, record.fileId);
+                    protectedKeys.add(record.storageKey);
+                    counts.recovered += 1;
+                    continue;
+                  }
+                  if (engine.state !== 'FINALIZED') { protectedKeys.add(record.storageKey); counts.skipped += 1; continue; }
+                  await session.markEngineReleasePending(record.transferId, record.fileId);
+                  if (!await session.beginEnginePublicationRecovery(record)) { protectedKeys.add(record.storageKey); counts.skipped += 1; continue; }
+                  await this.storage.delete(record.storageKey);
+                  await this.options.publication.exportArtifact({ transferId: record.transferId, fileId: record.fileId,
+                    originalName: record.originalName ?? '', storageKey: record.storageKey,
+                    mimeType: record.mimeType ?? 'application/octet-stream', sizeBytes: record.sizeBytes, sha256: record.sha256 }, lease);
+                  if (await this.storage.verifyFile(record.storageKey, record.sizeBytes, record.sha256) !== 'available')
+                    throw new Error('re-exported application file failed integrity verification');
+                  if (!await session.markRecoveredEnginePublicationReady(record)) throw new Error('recovered READY state transition was not confirmed');
+                  await lease.releaseFinalized(record.transferId, record.fileId);
+                  await session.clearEngineReleasePending(record.transferId, record.fileId);
+                  counts.recovered += 1;
+                } catch (error) {
+                  protectedKeys.add(record.storageKey);
+                  counts.failed += 1;
+                  console.error('[cleanup] READY file re-publication failed', errorCode(error));
+                } finally { lease.release(); }
+              } else if (record.engineReleasePending) {
+                protectedKeys.add(record.storageKey);
+                counts.failed += 1;
+                console.error('[cleanup] Engine-backed READY file cannot be safely reconciled', 'RECOVERY_METADATA_INVALID');
               } else {
                 await this.markUnavailableAndDelete(session, record, handledKeys, protectedKeys, counts);
               }
@@ -155,9 +281,40 @@ export class CleanupWorker {
 
           if (record.transferStatus === 'READY' && expired) {
             // If expiry deletion failed earlier, retry the physical file but keep the expired row for another pass.
+            if (protectedKeys.has(record.storageKey)) continue;
             if (!handledKeys.has(record.storageKey) && await this.deleteStorageKey(record.storageKey, counts)) {
               handledKeys.add(record.storageKey);
             }
+            continue;
+          }
+
+          if (record.transferStatus === 'FAILED' && record.engineReleasePending && record.fileId) {
+            const lease = acquireEngineLease();
+            if (!lease) continue;
+            try {
+              await session.markEngineReleasePending(record.transferId, record.fileId);
+              const engine = await lease.status(record.transferId);
+              const appFile = record.sizeBytes !== null && record.sha256
+                ? await this.storage.verifyFile(record.storageKey, record.sizeBytes, record.sha256) : 'missing';
+              if (engine.state === 'NOT_FOUND') {
+                // A failed row with no engine artifact is ambiguous. Keep its remaining app file and metadata for review.
+                protectedKeys.add(record.storageKey);
+                counts.skipped += 1;
+                continue;
+              }
+              if (engine.state === 'FINALIZED' && appFile === 'available') await lease.releaseFinalized(record.transferId, record.fileId);
+              else if (appFile !== 'available') {
+                protectedKeys.add(record.storageKey);
+                counts.skipped += 1;
+                continue;
+              }
+              await session.clearEngineReleasePending(record.transferId, record.fileId);
+              if (!handledKeys.has(record.storageKey) && await this.deleteStorageKey(record.storageKey, counts))
+                handledKeys.add(record.storageKey);
+            } catch (error) {
+              counts.failed += 1;
+              console.error('[cleanup] Failed transfer engine release retry failed', errorCode(error));
+            } finally { lease.release(); }
             continue;
           }
 
@@ -175,6 +332,7 @@ export class CleanupWorker {
           if (visited.has(artifact.storageKey)) continue;
           visited.add(artifact.storageKey);
           if (protectedKeys.has(artifact.storageKey) || handledKeys.has(artifact.storageKey)) continue;
+          if (engineLeaseBusy && artifact.kind === 'temporary') { counts.skipped += 1; continue; }
           if (artifact.modifiedAt.getTime() > orphanGraceCutoff) {
             counts.skipped += 1;
             continue;

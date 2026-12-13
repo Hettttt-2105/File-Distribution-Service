@@ -39,6 +39,7 @@ export interface StorageAdapter {
     produce: (writeChunk: (chunk: Buffer) => Promise<void>) => Promise<void>): Promise<void>;
   inspectFile(storageKey: string, expectedSize: number): Promise<void>;
   checkFile(storageKey: string, expectedSize: number): Promise<'available' | 'missing' | 'invalid'>;
+  verifyFile(storageKey: string, expectedSize: number, expectedSha256: string): Promise<'available' | 'missing' | 'invalid'>;
   openReadStream(storageKey: string, expectedSize: number, range?: ReadRange): Promise<Readable>;
   delete(storageKey: string): Promise<void>;
   listArtifacts(): Promise<StorageInventory>;

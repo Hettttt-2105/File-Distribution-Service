@@ -1,10 +1,12 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CleanupWorker } from '../src/modules/cleanup/cleanup.worker';
+import { EnginePublicationService } from '../src/modules/transfers/engine-publication.service';
+import type { EngineUploadLease } from '../src/engine/engine-supervisor';
 import { PostgresCleanupRepository } from '../src/modules/cleanup/cleanup.repository';
 import type {
   CleanupLockResult,
@@ -25,6 +27,7 @@ class MemoryCleanupRepository implements CleanupRepository, CleanupSession {
   readonly removed = new Set<string>();
   lockBusy = false;
   failDatabase = false;
+  failDeleteExpired = false;
   recoverCalls = 0;
 
   async withCleanupLock<T>(operation: (session: CleanupSession) => Promise<T>): Promise<CleanupLockResult<T>> {
@@ -50,7 +53,7 @@ class MemoryCleanupRepository implements CleanupRepository, CleanupSession {
   async listExpiredTransfers(limit: number): Promise<readonly string[]> {
     this.throwIfDatabaseFailed();
     return [...this.records.values()]
-      .filter((row) => row.transferStatus === 'READY' && row.expiresAt !== null && row.expiresAt <= new Date())
+      .filter((row) => ['READY', 'ENGINE_READY', 'EXPORTING'].includes(row.transferStatus) && row.expiresAt !== null && row.expiresAt <= new Date())
       .slice(0, limit).map((row) => row.transferId);
   }
 
@@ -60,10 +63,18 @@ class MemoryCleanupRepository implements CleanupRepository, CleanupSession {
     return row?.storageKey ? [row.storageKey] : [];
   }
 
-  async deleteExpiredTransfer(id: string): Promise<boolean> {
+  async getExpiredCleanupRecord(id: string) {
     this.throwIfDatabaseFailed();
     const row = this.records.get(id);
-    if (!row || row.transferStatus !== 'READY' || !row.expiresAt || row.expiresAt > new Date()) return false;
+    return row ? { transferId: id, fileId: row.fileId, storageKey: row.storageKey,
+      engineReleasePending: row.engineReleasePending || ['ENGINE_READY', 'EXPORTING'].includes(row.transferStatus) } : null;
+  }
+
+  async deleteExpiredTransfer(id: string): Promise<boolean> {
+    this.throwIfDatabaseFailed();
+    if (this.failDeleteExpired) throw new Error('simulated expired-row delete failure');
+    const row = this.records.get(id);
+    if (!row || !['READY', 'ENGINE_READY', 'EXPORTING'].includes(row.transferStatus) || !row.expiresAt || row.expiresAt > new Date() || row.engineReleasePending) return false;
     this.records.delete(id);
     this.removed.add(id);
     return true;
@@ -71,7 +82,8 @@ class MemoryCleanupRepository implements CleanupRepository, CleanupSession {
 
   async listStorageRecords(): Promise<readonly CleanupStorageRecord[]> {
     this.throwIfDatabaseFailed();
-    return [...this.records.values()];
+    return [...this.records.values()].map((row) => ({ ...row,
+      engineReleasePending: row.engineReleasePending || ['ENGINE_READY', 'EXPORTING'].includes(row.transferStatus) }));
   }
 
   async markReadyTransferUnavailable(id: string, fileId: string | null): Promise<boolean> {
@@ -83,18 +95,68 @@ class MemoryCleanupRepository implements CleanupRepository, CleanupSession {
     return true;
   }
 
+  async markRecoveredEnginePublicationReady(record: CleanupStorageRecord): Promise<boolean> {
+    this.throwIfDatabaseFailed();
+    const row = this.records.get(record.transferId);
+    if (!row || !['ENGINE_READY', 'EXPORTING'].includes(row.transferStatus) || row.fileId !== record.fileId ||
+        row.storageKey !== record.storageKey || row.sizeBytes !== record.sizeBytes || row.sha256 !== record.sha256 ||
+        row.expiresAt && row.expiresAt <= new Date()) return false;
+    this.records.set(record.transferId, { ...row, transferStatus: 'READY', fileStatus: 'COMPLETED' });
+    return true;
+  }
+
+  async beginEnginePublicationRecovery(record: CleanupStorageRecord): Promise<boolean> {
+    this.throwIfDatabaseFailed();
+    const row = this.records.get(record.transferId);
+    if (!row || row.transferStatus !== 'READY' || row.fileStatus !== 'COMPLETED' ||
+        row.fileId !== record.fileId || row.storageKey !== record.storageKey || row.sizeBytes !== record.sizeBytes ||
+        row.sha256 !== record.sha256 || !row.engineReleasePending || row.expiresAt && row.expiresAt <= new Date()) return false;
+    this.records.set(record.transferId, { ...row, transferStatus: 'EXPORTING', fileStatus: 'EXPORTING' });
+    return true;
+  }
+
+  async clearEngineReleasePending(id: string, fileId: string): Promise<void> {
+    this.throwIfDatabaseFailed();
+    const row = this.records.get(id);
+    if (!row || row.fileId !== fileId) throw new Error('release metadata not found');
+    this.records.set(id, { ...row, engineReleasePending: false });
+  }
+
+  async markEngineReleasePending(id: string, fileId: string): Promise<void> {
+    this.throwIfDatabaseFailed();
+    const row = this.records.get(id);
+    if (!row || row.fileId !== fileId) throw new Error('release metadata not found');
+    this.records.set(id, { ...row, engineReleasePending: true });
+  }
+
   private throwIfDatabaseFailed(): void {
     if (this.failDatabase) throw new Error('simulated database outage');
   }
 }
 
-async function makeContext(): Promise<{ root: string; storage: LocalStorageAdapter; repository: MemoryCleanupRepository; worker: CleanupWorker }> {
+async function makeContext(options: { engine?: ConstructorParameters<typeof CleanupWorker>[2]['engine']; publication?: ConstructorParameters<typeof CleanupWorker>[2]['publication'] } = {}): Promise<{ root: string; storage: LocalStorageAdapter; repository: MemoryCleanupRepository; worker: CleanupWorker }> {
   const root = await mkdtemp(path.join(os.tmpdir(), 'relay-cleanup-test-'));
   roots.push(root);
   const storage = new LocalStorageAdapter(root);
   const repository = new MemoryCleanupRepository();
-  const worker = new CleanupWorker(repository, storage, { intervalMs: 60_000, incompleteUploadTimeoutMs: 60_000 });
+  const worker = new CleanupWorker(repository, storage, { intervalMs: 60_000, incompleteUploadTimeoutMs: 60_000, ...options });
   return { root, storage, repository, worker };
+}
+
+function makeEngine(state: string, payload = Buffer.from('cleanup payload')) {
+  const order: string[] = [];
+  const lease = {
+    status: vi.fn(async (transferId: string) => ({ transferId, state })),
+    releaseFinalized: vi.fn(async () => { order.push('engine-release'); return true; }),
+    export: vi.fn(async (transferId: string, fileId: string, metadata: (value: { transferId: string; fileId: string; sizeBytes: bigint; chunkSize: number; sha256: string }) => Promise<void>, chunk: (value: Buffer) => Promise<void>) => {
+      await metadata({ transferId, fileId, sizeBytes: BigInt(payload.length), chunkSize: Math.max(1, payload.length),
+        sha256: createHash('sha256').update(payload).digest('hex') });
+      await chunk(payload);
+    }),
+    release: vi.fn(),
+  } as unknown as EngineUploadLease;
+  const engine = { acquireUploadLease: vi.fn(() => lease) };
+  return { engine, lease, order };
 }
 
 async function store(storage: LocalStorageAdapter, key = randomUUID(), bytes = 'cleanup payload'): Promise<string> {
@@ -125,6 +187,10 @@ function addRecord(
     fileStatus,
     storageKey: key,
     sizeBytes: key ? sizeBytes : null,
+    sha256: key ? createHash('sha256').update('cleanup payload').digest('hex') : null,
+    originalName: key ? 'cleanup.bin' : null,
+    mimeType: key ? 'application/octet-stream' : null,
+    engineReleasePending: status === 'ENGINE_READY' || status === 'EXPORTING',
   });
   return transferId;
 }
@@ -157,6 +223,209 @@ describe('cleanup and recovery worker', () => {
     await worker.runOnce();
     expect(repository.records.get(id)?.transferStatus).toBe('EXPORTING');
     await expect(readdir(path.join(root, 'final'))).resolves.toContain(key);
+  });
+
+  it('reconciles a valid application file left behind by an interrupted EXPORTING database transition', async () => {
+    const { root, storage, repository } = await makeContext();
+    const key = await store(storage);
+    const id = addRecord(repository, key, 'EXPORTING', recent(), new Date(Date.now() + 60_000), 'EXPORTING');
+    const { engine, lease } = makeEngine('NOT_FOUND');
+    const worker = new CleanupWorker(repository, storage, { intervalMs: 60_000, incompleteUploadTimeoutMs: 60_000,
+      engine, publication: { exportArtifact: vi.fn() } });
+
+    const summary = await worker.runOnce();
+
+    expect(repository.records.get(id)).toMatchObject({ transferStatus: 'READY', fileStatus: 'COMPLETED', engineReleasePending: false });
+    expect(await storage.verifyFile(key, 15, createHash('sha256').update('cleanup payload').digest('hex'))).toBe('available');
+    expect(lease.releaseFinalized).not.toHaveBeenCalled();
+    expect(summary.recovered).toBe(1);
+    expect(root).toBeTruthy();
+  });
+
+  it('re-exports a finalized ENGINE_READY artifact and only marks it READY after verification', async () => {
+    const { storage, repository } = await makeContext();
+    const key = randomUUID();
+    const id = addRecord(repository, key, 'ENGINE_READY', recent(), new Date(Date.now() + 60_000), 'ENGINE_READY');
+    const payload = Buffer.from('recovered engine bytes');
+    const row = repository.records.get(id)!;
+    repository.records.set(id, { ...row, sizeBytes: payload.length,
+      sha256: createHash('sha256').update(payload).digest('hex') });
+    const { engine, lease } = makeEngine('FINALIZED', payload);
+    const publication = new EnginePublicationService({} as never, storage);
+    const worker = new CleanupWorker(repository, storage, { intervalMs: 60_000, incompleteUploadTimeoutMs: 60_000,
+      engine, publication });
+
+    await worker.runOnce();
+
+    expect(repository.records.get(id)).toMatchObject({ transferStatus: 'READY', fileStatus: 'COMPLETED', engineReleasePending: false });
+    expect(lease.export).toHaveBeenCalledOnce();
+    expect(lease.releaseFinalized).toHaveBeenCalledOnce();
+    expect(await storage.verifyFile(key, payload.length, createHash('sha256').update(payload).digest('hex'))).toBe('available');
+  });
+
+  it('repairs a tampered READY application file from the retained finalized engine artifact before releasing it', async () => {
+    const { root, storage, repository } = await makeContext();
+    const key = randomUUID();
+    await store(storage, key, 'tampered content');
+    const id = addRecord(repository, key, 'READY', recent(), new Date(Date.now() + 60_000), 'COMPLETED');
+    repository.records.set(id, { ...repository.records.get(id)!, engineReleasePending: true });
+    const { engine, lease } = makeEngine('FINALIZED');
+    const publication = new EnginePublicationService({} as never, storage);
+    const worker = new CleanupWorker(repository, storage, { intervalMs: 60_000, incompleteUploadTimeoutMs: 60_000,
+      engine, publication });
+
+    const summary = await worker.runOnce();
+
+    expect(repository.records.get(id)).toMatchObject({ transferStatus: 'READY', fileStatus: 'COMPLETED', engineReleasePending: false });
+    await expect(readFile(path.join(root, 'final', key), 'utf8')).resolves.toBe('cleanup payload');
+    expect(lease.export).toHaveBeenCalledOnce();
+    expect(lease.releaseFinalized).toHaveBeenCalledOnce();
+    expect(summary.recovered).toBe(1);
+  });
+
+  it('keeps private recovery metadata unchanged when both engine and verified app copy are missing', async () => {
+    const { storage, repository } = await makeContext();
+    const key = randomUUID();
+    const id = addRecord(repository, key, 'EXPORTING', recent(), new Date(Date.now() + 60_000), 'EXPORTING');
+    const { engine } = makeEngine('NOT_FOUND');
+    const worker = new CleanupWorker(repository, storage, { intervalMs: 60_000, incompleteUploadTimeoutMs: 60_000,
+      engine, publication: { exportArtifact: vi.fn() } });
+
+    const summary = await worker.runOnce();
+
+    expect(repository.records.get(id)?.transferStatus).toBe('EXPORTING');
+    expect(repository.records.get(id)?.engineReleasePending).toBe(true);
+    expect(summary.failed).toBeGreaterThan(0);
+  });
+
+  it('does not delete an expired published copy when the engine is unavailable', async () => {
+    const { root, storage, repository } = await makeContext();
+    const key = await store(storage);
+    const id = addRecord(repository, key, 'READY', recent(), old(1_000), 'COMPLETED');
+    const row = repository.records.get(id)!;
+    repository.records.set(id, { ...row, engineReleasePending: true });
+    const engine = { acquireUploadLease: vi.fn(() => { throw new Error('engine unavailable'); }) };
+    const summary = await new CleanupWorker(repository, storage, { intervalMs: 60_000, incompleteUploadTimeoutMs: 60_000, engine }).runOnce();
+    expect(repository.records.has(id)).toBe(true);
+    await expect(readFile(path.join(root, 'final', key))).resolves.toBeTruthy();
+    expect(summary.skipped).toBeGreaterThan(0);
+  });
+
+  it('does not release an expired engine artifact when application-file deletion fails', async () => {
+    const { root, storage, repository } = await makeContext();
+    const key = await store(storage);
+    const id = addRecord(repository, key, 'READY', recent(), old(1_000), 'COMPLETED');
+    const row = repository.records.get(id)!;
+    repository.records.set(id, { ...row, engineReleasePending: true });
+    const { engine, lease } = makeEngine('FINALIZED');
+    vi.spyOn(storage, 'delete').mockRejectedValue(new Error('simulated filesystem failure'));
+    const summary = await new CleanupWorker(repository, storage, { intervalMs: 60_000, incompleteUploadTimeoutMs: 60_000, engine }).runOnce();
+    expect(lease.releaseFinalized).not.toHaveBeenCalled();
+    expect(repository.records.has(id)).toBe(true);
+    await expect(readFile(path.join(root, 'final', key))).resolves.toBeTruthy();
+    expect(summary.failed).toBeGreaterThan(0);
+  });
+
+  it('removes an expired engine-only transfer after authenticated idempotent release', async () => {
+    const { repository, storage } = await makeContext();
+    const id = addRecord(repository, randomUUID(), 'ENGINE_READY', old(), old(), 'ENGINE_READY');
+    repository.records.set(id, { ...repository.records.get(id)!, engineReleasePending: false });
+    const { engine, lease } = makeEngine('FINALIZED');
+    const summary = await new CleanupWorker(repository, storage, { intervalMs: 60_000, incompleteUploadTimeoutMs: 60_000, engine }).runOnce();
+    expect(lease.releaseFinalized).toHaveBeenCalledOnce();
+    expect(repository.records.has(id)).toBe(false);
+    expect(summary.deleted).toBeGreaterThan(0);
+  });
+
+  it('keeps expired metadata after database deletion failure and removes it on a later idempotent pass', async () => {
+    const { root, storage, repository } = await makeContext();
+    const key = await store(storage);
+    const id = addRecord(repository, key, 'READY', recent(), old(1_000), 'COMPLETED');
+    repository.records.set(id, { ...repository.records.get(id)!, engineReleasePending: true });
+    const { engine, lease } = makeEngine('FINALIZED');
+    const worker = new CleanupWorker(repository, storage, { intervalMs: 60_000, incompleteUploadTimeoutMs: 60_000, engine });
+    repository.failDeleteExpired = true;
+
+    expect((await worker.runOnce()).failed).toBeGreaterThan(0);
+    expect(repository.records.get(id)?.engineReleasePending).toBe(false);
+    await expect(readdir(path.join(root, 'final'))).resolves.toEqual([]);
+    expect(lease.releaseFinalized).toHaveBeenCalledOnce();
+
+    repository.failDeleteExpired = false;
+    (lease.status as ReturnType<typeof vi.fn>).mockResolvedValue({ transferId: id, state: 'NOT_FOUND' });
+    expect((await worker.runOnce()).deleted).toBeGreaterThan(0);
+    expect(repository.records.has(id)).toBe(false);
+  });
+
+  it('continues expired cleanup for unrelated transfers after one engine status request fails', async () => {
+    const { root, storage, repository } = await makeContext();
+    const firstKey = await store(storage);
+    const secondKey = await store(storage);
+    const firstId = addRecord(repository, firstKey, 'READY', recent(), old(1_000), 'COMPLETED');
+    const secondId = addRecord(repository, secondKey, 'READY', recent(), old(1_000), 'COMPLETED');
+    repository.records.set(firstId, { ...repository.records.get(firstId)!, engineReleasePending: true });
+    repository.records.set(secondId, { ...repository.records.get(secondId)!, engineReleasePending: true });
+    const { engine, lease } = makeEngine('FINALIZED');
+    (lease.status as ReturnType<typeof vi.fn>).mockImplementation(async (transferId: string) => {
+      if (transferId === firstId) throw new Error('temporary engine connection failure');
+      return { transferId, state: 'FINALIZED' };
+    });
+    const summary = await new CleanupWorker(repository, storage, { intervalMs: 60_000, incompleteUploadTimeoutMs: 60_000, engine }).runOnce();
+    expect(repository.records.has(firstId)).toBe(true);
+    expect(repository.records.has(secondId)).toBe(false);
+    expect(summary.failed).toBeGreaterThan(0);
+    await expect(readdir(path.join(root, 'final'))).resolves.toEqual([firstKey]);
+  });
+
+  it.skipIf(process.platform === 'win32')('does not follow a symlink while deleting a storage artifact', async () => {
+    const { root, storage } = await makeContext();
+    const outside = path.join(root, 'outside');
+    const key = randomUUID();
+    await writeFile(outside, 'preserve outside target');
+    await (await import('node:fs/promises')).symlink(outside, path.join(root, 'final', key));
+    await expect(storage.delete(key)).rejects.toThrow();
+    await expect(readFile(outside, 'utf8')).resolves.toBe('preserve outside target');
+  });
+
+  it('does not reconcile an EXPORTING row while another operation holds engine admission', async () => {
+    const { root, storage, repository } = await makeContext();
+    const key = await store(storage);
+    const id = addRecord(repository, key, 'EXPORTING', old(), new Date(Date.now() + 60_000), 'EXPORTING');
+    const engine = { acquireUploadLease: vi.fn(() => { throw new Error('engine operation in progress'); }) };
+    const publication = { exportArtifact: vi.fn() };
+    const summary = await new CleanupWorker(repository, storage, { intervalMs: 60_000, incompleteUploadTimeoutMs: 60_000,
+      engine, publication }).runOnce();
+    expect(repository.records.get(id)?.transferStatus).toBe('EXPORTING');
+    expect(publication.exportArtifact).not.toHaveBeenCalled();
+    await expect(readFile(path.join(root, 'final', key))).resolves.toBeTruthy();
+    expect(summary.failed).toBe(0);
+  });
+
+  it('deletes expired published storage before release and retains metadata when release fails, then retries idempotently', async () => {
+    const { root, storage, repository } = await makeContext();
+    const key = await store(storage);
+    const id = addRecord(repository, key, 'READY', recent(), old(1_000), 'COMPLETED');
+    const row = repository.records.get(id)!;
+    repository.records.set(id, { ...row, engineReleasePending: true });
+    const { engine, lease, order } = makeEngine('FINALIZED');
+    const originalDelete = storage.delete.bind(storage);
+    vi.spyOn(storage, 'delete').mockImplementation(async (storageKey) => {
+      order.push('application-delete');
+      await originalDelete(storageKey);
+    });
+    lease.releaseFinalized = vi.fn(async () => { order.push('engine-release'); throw new Error('engine unavailable'); });
+    const worker = new CleanupWorker(repository, storage, { intervalMs: 60_000, incompleteUploadTimeoutMs: 60_000, engine });
+
+    const first = await worker.runOnce();
+    expect(first.failed).toBeGreaterThan(0);
+    expect(repository.records.has(id)).toBe(true);
+    expect(order.indexOf('application-delete')).toBeLessThan(order.indexOf('engine-release'));
+    await expect(readdir(path.join(root, 'final'))).resolves.toEqual([]);
+
+    (lease.status as ReturnType<typeof vi.fn>).mockResolvedValue({ transferId: id, state: 'NOT_FOUND' });
+    const second = await worker.runOnce();
+    expect(second.deleted).toBeGreaterThan(0);
+    expect(repository.records.has(id)).toBe(false);
   });
 
   it.each(['UPLOADING', 'VERIFYING'])('recovers stale %s rows before removing their storage files', async (status) => {

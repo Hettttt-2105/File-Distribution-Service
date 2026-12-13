@@ -155,7 +155,8 @@ export class PostgresTransferRepository implements TransferRepository {
           [input.fileId, input.transferId, input.sizeBytes, input.sha256]
         );
         const transfer = await client.query(
-          `UPDATE transfers SET status = 'ENGINE_READY', total_size_bytes = $2, engine_release_pending = true, updated_at = NOW()
+          `UPDATE transfers SET status = 'ENGINE_READY', total_size_bytes = $2, engine_release_pending = true,
+             expires_at = NOW() + ttl_seconds * INTERVAL '1 second', updated_at = NOW()
            WHERE id = $1 AND status = 'VERIFYING' AND expires_at IS NULL`,
           [input.transferId, input.sizeBytes]
         );
@@ -169,7 +170,7 @@ export class PostgresTransferRepository implements TransferRepository {
     try {
       return await inTransaction(client, async () => {
         const transfer = await client.query(`UPDATE transfers SET status = 'EXPORTING', updated_at = NOW()
-          WHERE id = $1 AND status = 'ENGINE_READY' AND expires_at IS NULL`, [transferId]);
+          WHERE id = $1 AND status = 'ENGINE_READY' AND expires_at > NOW()`, [transferId]);
         const file = await client.query<{ original_name: string; storage_key: string; mime_type: string; size_bytes: string; sha256: string }>(
           `UPDATE transfer_files SET status = 'EXPORTING', updated_at = NOW()
            WHERE id = $1 AND transfer_id = $2 AND status = 'ENGINE_READY'
@@ -204,9 +205,8 @@ export class PostgresTransferRepository implements TransferRepository {
         const file = await client.query(`UPDATE transfer_files SET status = 'COMPLETED', updated_at = NOW()
           WHERE id = $1 AND transfer_id = $2 AND status = 'EXPORTING' AND size_bytes = $3 AND sha256 = $4
           RETURNING created_at`, [input.fileId, input.transferId, input.sizeBytes, input.sha256]);
-        const transfer = await client.query<{ expires_at: Date }>(`UPDATE transfers SET status = 'READY', verified_at = NOW(),
-          expires_at = NOW() + ttl_seconds * INTERVAL '1 second', updated_at = NOW()
-          WHERE id = $1 AND status = 'EXPORTING' AND engine_release_pending = true RETURNING expires_at`, [input.transferId]);
+        const transfer = await client.query<{ expires_at: Date }>(`UPDATE transfers SET status = 'READY', verified_at = NOW(), updated_at = NOW()
+          WHERE id = $1 AND status = 'EXPORTING' AND engine_release_pending = true AND expires_at > NOW() RETURNING expires_at`, [input.transferId]);
         if (file.rowCount !== 1 || transfer.rowCount !== 1) throw new Error('Engine READY transition failed');
         return { transferId: input.transferId, fileId: input.fileId, storageKey: input.storageKey,
           originalName: input.originalName, mimeType: input.mimeType, sizeBytes: input.sizeBytes, sha256: input.sha256,

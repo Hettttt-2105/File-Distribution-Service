@@ -1,7 +1,7 @@
 import type { EngineUploadLease } from '../../engine/engine-supervisor';
 import type { StorageAdapter } from '../../storage/storage.interface';
 import { AppError } from '../../utils/app-error';
-import type { CompletedTransfer, TransferRepository } from './transfer.repository';
+import type { CompletedTransfer, EnginePublicationRecord, TransferRepository } from './transfer.repository';
 
 export class EnginePublicationService {
   constructor(private readonly repository: TransferRepository, private readonly storage: StorageAdapter) {}
@@ -12,20 +12,7 @@ export class EnginePublicationService {
     catch { throw new AppError('The engine transfer is not available for publication', 409, 'ENGINE_PUBLICATION_CONFLICT'); }
 
     try {
-      await this.storage.publishExport(record.storageKey, record.sizeBytes, record.sha256, async (writeChunk) => {
-        let sawMetadata = false;
-        await lease.export(transferId, fileId, async (metadata) => {
-          if (sawMetadata || metadata.transferId.toLowerCase() !== transferId.toLowerCase() ||
-              metadata.fileId.toLowerCase() !== fileId.toLowerCase() || metadata.sizeBytes !== BigInt(record.sizeBytes) ||
-              metadata.sha256.toLowerCase() !== record.sha256.toLowerCase())
-            throw new AppError('The engine export metadata does not match the stored transfer', 502, 'ENGINE_EXPORT_INVALID', false);
-          sawMetadata = true;
-        }, async (chunk) => {
-          if (!sawMetadata) throw new AppError('The engine sent file data before export metadata', 502, 'ENGINE_EXPORT_INVALID', false);
-          await writeChunk(chunk);
-        });
-        if (!sawMetadata) throw new AppError('The engine omitted export metadata', 502, 'ENGINE_EXPORT_INVALID', false);
-      });
+      await this.exportArtifact(record, lease);
     } catch (error) {
       // publishExport removes its temporary file on every pre-install failure. Leave the engine artifact intact.
       await this.repository.revertEnginePublication(transferId, fileId).catch(() => undefined);
@@ -45,5 +32,27 @@ export class EnginePublicationService {
       console.warn('[engine] Published artifact release remains pending', code);
     }
     return completed;
+  }
+
+  async exportArtifact(record: EnginePublicationRecord, lease: EngineUploadLease): Promise<void> {
+    try {
+      await this.storage.publishExport(record.storageKey, record.sizeBytes, record.sha256, async (writeChunk) => {
+        let sawMetadata = false;
+        await lease.export(record.transferId, record.fileId, async (metadata) => {
+          if (sawMetadata || metadata.transferId.toLowerCase() !== record.transferId.toLowerCase() ||
+              metadata.fileId.toLowerCase() !== record.fileId.toLowerCase() || metadata.sizeBytes !== BigInt(record.sizeBytes) ||
+              metadata.sha256.toLowerCase() !== record.sha256.toLowerCase())
+            throw new AppError('The engine export metadata does not match the stored transfer', 502, 'ENGINE_EXPORT_INVALID', false);
+          sawMetadata = true;
+        }, async (chunk) => {
+          if (!sawMetadata) throw new AppError('The engine sent file data before export metadata', 502, 'ENGINE_EXPORT_INVALID', false);
+          await writeChunk(chunk);
+        });
+        if (!sawMetadata) throw new AppError('The engine omitted export metadata', 502, 'ENGINE_EXPORT_INVALID', false);
+      });
+    } catch (error) {
+      if (error instanceof AppError) throw error;
+      throw new AppError('The file could not be safely exported from the transfer engine', 503, 'ENGINE_EXPORT_FAILED', false);
+    }
   }
 }

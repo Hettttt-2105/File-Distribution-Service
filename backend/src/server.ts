@@ -3,7 +3,6 @@ import { createApp } from './app';
 import { checkDatabaseHealth, closeDatabasePool } from './config/database';
 import { env } from './config/env';
 import path from 'node:path';
-import { LocalStorageAdapter } from './storage/local-storage.adapter';
 import { PostgresCleanupRepository } from './modules/cleanup/cleanup.repository';
 import { CleanupWorker } from './modules/cleanup/cleanup.worker';
 import { EngineSupervisor } from './engine/engine-supervisor';
@@ -26,26 +25,30 @@ async function startServer(): Promise<void> {
     const engineReady = await engineSupervisor.start();
     console.info(`[startup] Relay Engine ${engineReady ? 'authenticated and ready' : 'unavailable; retrying with backoff'}`);
   }
+  const transferRepository = new PostgresTransferRepository();
+  const applicationStorage = new TransferStorageAdapter(path.resolve(process.cwd(), env.storageRoot));
+  const enginePublication = new EnginePublicationService(transferRepository, applicationStorage);
   const app = createApp({ health: {
     checkDatabaseHealth,
     environment: env.nodeEnv,
     engineStatus: () => engineSupervisor.status === 'up' ? 'up' : engineSupervisor.status === 'disabled' ? 'disabled' : 'down',
   }, transfers: {
-    service: new TransferService(new PostgresTransferRepository(),
-      new TransferStorageAdapter(path.resolve(process.cwd(), env.storageRoot)), { maxUploadBytes: env.maxUploadBytes }),
+    service: new TransferService(transferRepository, applicationStorage, { maxUploadBytes: env.maxUploadBytes }),
     maxUploadBytes: env.maxUploadBytes,
     uploadTimeoutMs: env.uploadTimeoutMs,
     engineUpload: { enabled: env.engineUploadsEnabled,
-      service: new EngineUploadService(new PostgresTransferRepository(), env.maxUploadBytes),
-      publication: new EnginePublicationService(new PostgresTransferRepository(), new TransferStorageAdapter(path.resolve(process.cwd(), env.storageRoot))),
+      service: new EngineUploadService(transferRepository, env.maxUploadBytes),
+      publication: enginePublication,
       supervisor: engineSupervisor },
   } });
   const cleanupWorker = new CleanupWorker(
     new PostgresCleanupRepository(),
-    new LocalStorageAdapter(path.resolve(process.cwd(), env.storageRoot)),
+    applicationStorage,
     {
       intervalMs: env.cleanupIntervalMs,
       incompleteUploadTimeoutMs: env.incompleteUploadTimeoutMs,
+      engine: engineSupervisor,
+      publication: enginePublication,
     }
   );
 
@@ -56,6 +59,9 @@ async function startServer(): Promise<void> {
     console.warn('[startup] PostgreSQL initial check failed; /health will report 503 until available');
   }
 
+  cleanupWorker.start();
+  await cleanupWorker.runOnce();
+
   const server: Server = app.listen(env.port, () => {
     console.info(
       `[startup] Relay backend listening on port ${env.port} (env=${env.nodeEnv})`
@@ -63,7 +69,6 @@ async function startServer(): Promise<void> {
   });
   server.requestTimeout = env.uploadTimeoutMs;
   server.maxConnections = MAX_HTTP_CONNECTIONS;
-  cleanupWorker.start();
 
   let shuttingDown = false;
 
