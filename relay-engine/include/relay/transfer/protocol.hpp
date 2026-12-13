@@ -21,6 +21,7 @@ enum class TransferState : std::uint8_t {
     ReadyToFinalize = 3,
     Finalized = 4,
     Failed = 5,
+    Releasing = 6,
 };
 
 struct BeginTransfer { std::string transfer_id, file_id; std::uint64_t file_size{}; std::uint32_t chunk_size{}; std::uint64_t total_chunks{}; std::optional<std::string> expected_sha256; };

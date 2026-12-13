@@ -53,6 +53,11 @@ async function listen(handler: (socket: Socket) => void): Promise<{ server: Serv
 }
 
 const TRANSFER_ID = '123e4567-e89b-12d3-a456-426614174000';
+const FILE_ID = '123e4567-e89b-12d3-a456-426614174001';
+
+function str(value: string): Buffer { const bytes = Buffer.from(value); const size = Buffer.alloc(2); size.writeUInt16BE(bytes.length); return Buffer.concat([size, bytes]); }
+function num32(value: number): Buffer { const bytes = Buffer.alloc(4); bytes.writeUInt32BE(value); return bytes; }
+function num64(value: bigint): Buffer { const bytes = Buffer.alloc(8); bytes.writeBigUInt64BE(value); return bytes; }
 
 async function authenticatedStatusServer(
   response: (socket: Socket, request: { version: number; opcode: number; id: number; payload: Buffer }) => void,
@@ -89,6 +94,43 @@ function statusRequestPayload(): Buffer {
 }
 
 describe('engine mutual authentication protocol', () => {
+  it('validates ordered bounded export frames and an idempotent release acknowledgement', async () => {
+    const secret = randomBytes(32);
+    const content = Buffer.from('abcde');
+    const digest = createHash('sha256').update(content).digest('hex');
+    const fake = await listen((socket) => {
+      void (async () => {
+        const init = await readFrame(socket);
+        const serverNonce = randomBytes(32);
+        sendFrame(socket, 6, init.id, Buffer.concat([serverNonce, proof(secret, 'relay/engine-auth/server/v2', init.payload, serverNonce)]));
+        await readFrame(socket);
+        sendFrame(socket, 8, init.id, proof(secret, 'relay/engine-auth/complete/v2', init.payload, serverNonce));
+        const ping = await readFrame(socket); sendFrame(socket, 2, ping.id);
+        const request = await readFrame(socket);
+        expect(request.opcode).toBe(0x1b);
+        const metadata = Buffer.concat([str(TRANSFER_ID), str(FILE_ID), num64(BigInt(content.length)), num32(3), str(digest)]);
+        sendFrame(socket, 0x1c, request.id, metadata);
+        sendFrame(socket, 0x1d, request.id, Buffer.concat([str(TRANSFER_ID), str(FILE_ID), num64(0n), num32(3), content.subarray(0, 3)]));
+        sendFrame(socket, 0x1d, request.id, Buffer.concat([str(TRANSFER_ID), str(FILE_ID), num64(3n), num32(2), content.subarray(3)]));
+        sendFrame(socket, 0x1e, request.id, Buffer.concat([str(TRANSFER_ID), str(FILE_ID), num64(BigInt(content.length)), str(digest)]));
+        const exportAck = await readFrame(socket);
+        expect(exportAck.opcode).toBe(0x21);
+        sendFrame(socket, 0x22, request.id, exportAck.payload);
+        const release = await readFrame(socket);
+        expect(release.opcode).toBe(0x1f);
+        sendFrame(socket, 0x20, release.id, Buffer.concat([str(TRANSFER_ID), str(FILE_ID), Buffer.from([1])]));
+      })().catch((error: unknown) => socket.destroy(error as Error));
+    });
+    const connection = await new EngineProtocolClient().connectAndAuthenticate(fake.port, secret);
+    let metadata: { transferId: string; fileId: string; sizeBytes: bigint; chunkSize: number; sha256: string } | undefined;
+    const received: Buffer[] = [];
+    await connection.exportTransfer(TRANSFER_ID, FILE_ID, async (value) => { metadata = value; }, async (chunk) => { received.push(Buffer.from(chunk)); });
+    expect(metadata).toMatchObject({ transferId: TRANSFER_ID, fileId: FILE_ID, sizeBytes: 5n, chunkSize: 3, sha256: digest });
+    expect(Buffer.concat(received)).toEqual(content);
+    await expect(connection.releaseFinalized(TRANSFER_ID, FILE_ID)).resolves.toBe(true);
+    connection.destroy();
+  });
+
   it('authenticates both directions and performs PING only after AUTH_OK', async () => {
     const secret = randomBytes(32);
     const fake = await listen((socket) => {

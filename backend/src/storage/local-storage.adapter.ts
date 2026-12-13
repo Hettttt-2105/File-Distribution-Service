@@ -1,6 +1,6 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { lstat, mkdir, open, readdir, realpath, rename, unlink } from 'node:fs/promises';
+import { link, lstat, mkdir, open, readdir, realpath, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -11,6 +11,55 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3
 
 export class LocalStorageAdapter implements StorageAdapter {
   constructor(private readonly rootDirectory: string) {}
+
+  async publishExport(storageKey: string, expectedSize: number, expectedSha256: string,
+    produce: (writeChunk: (chunk: Buffer) => Promise<void>) => Promise<void>): Promise<void> {
+    this.assertStorageKey(storageKey);
+    if (!Number.isSafeInteger(expectedSize) || expectedSize <= 0 || !/^[a-f0-9]{64}$/i.test(expectedSha256))
+      throw new AppError('Engine export metadata is invalid', 502, 'ENGINE_PROTOCOL_ERROR', false);
+    const temporaryDirectory = await this.storageDirectory('tmp', true);
+    const temporaryName = `${randomUUID()}.part`;
+    const temporaryPath = path.join(temporaryDirectory, temporaryName);
+    const hash = createHash('sha256');
+    let size = 0;
+    let handle: Awaited<ReturnType<typeof open>> | undefined;
+    let finalInstalled = false;
+    try {
+      handle = await open(temporaryPath, 'wx', 0o600);
+      await produce(async (chunk) => {
+        if (chunk.length === 0 || chunk.length > expectedSize - size)
+          throw new AppError('Engine export exceeded its declared size', 502, 'ENGINE_EXPORT_INVALID', false);
+        size += chunk.length;
+        hash.update(chunk);
+        let written = 0;
+        while (written < chunk.length) {
+          const result = await handle!.write(chunk, written, chunk.length - written);
+          if (result.bytesWritten <= 0) throw new Error('short write while storing engine export');
+          written += result.bytesWritten;
+        }
+      });
+      const actual = hash.digest('hex');
+      if (size !== expectedSize || actual !== expectedSha256.toLowerCase())
+        throw new AppError('Engine export failed independent size or SHA-256 verification', 502, 'ENGINE_EXPORT_INTEGRITY_FAILED', false);
+      await handle.sync();
+      await handle.close(); handle = undefined;
+      const finalDirectory = await this.storageDirectory('final', true);
+      const finalPath = path.join(finalDirectory, storageKey);
+      // Hard-link installation is atomic and fails if an unrelated final key already exists.
+      await link(temporaryPath, finalPath);
+      finalInstalled = true;
+      await unlink(temporaryPath).catch(() => undefined);
+      try {
+        const directoryHandle = await open(finalDirectory, 'r');
+        try { await directoryHandle.sync(); } finally { await directoryHandle.close(); }
+      } catch { /* Windows does not expose directory fsync through Node; file data was flushed before install. */ }
+    } catch (error) {
+      if (!finalInstalled) await unlink(temporaryPath).catch(() => undefined);
+      throw error;
+    } finally {
+      await handle?.close().catch(() => undefined);
+    }
+  }
 
   async writeAndVerify(stream: UploadStream, options: StoreUploadOptions): Promise<StoredUpload> {
     this.assertStorageKey(options.storageKey);

@@ -15,6 +15,7 @@ export interface CompletedTransferInput extends PendingTransferInput {
   readonly sha256: string;
 }
 export interface EngineReadyTransferInput extends CompletedTransferInput {}
+export interface EnginePublicationRecord extends Omit<EngineReadyTransferInput, 'managementTokenHash'> {}
 
 export interface CompletedTransfer {
   readonly transferId: string;
@@ -46,6 +47,10 @@ export interface TransferRepository {
   markVerifying(transferId: string, fileId: string, sizeBytes: number): Promise<void>;
   markCompleted(input: CompletedTransferInput): Promise<CompletedTransfer>;
   markEngineReady(input: EngineReadyTransferInput): Promise<void>;
+  beginEnginePublication(transferId: string, fileId: string): Promise<EnginePublicationRecord>;
+  revertEnginePublication(transferId: string, fileId: string): Promise<void>;
+  markEnginePublished(input: EnginePublicationRecord): Promise<CompletedTransfer>;
+  markEngineReleased(transferId: string, fileId: string): Promise<void>;
   markFailed(transferId: string, fileId: string, failureCode: string): Promise<void>;
 }
 
@@ -150,13 +155,76 @@ export class PostgresTransferRepository implements TransferRepository {
           [input.fileId, input.transferId, input.sizeBytes, input.sha256]
         );
         const transfer = await client.query(
-          `UPDATE transfers SET status = 'ENGINE_READY', total_size_bytes = $2, verified_at = NOW(), updated_at = NOW()
+          `UPDATE transfers SET status = 'ENGINE_READY', total_size_bytes = $2, engine_release_pending = true, updated_at = NOW()
            WHERE id = $1 AND status = 'VERIFYING' AND expires_at IS NULL`,
           [input.transferId, input.sizeBytes]
         );
         if (file.rowCount !== 1 || transfer.rowCount !== 1) throw new Error('Engine transfer state transition failed');
       });
     } finally { client.release(); }
+  }
+
+  async beginEnginePublication(transferId: string, fileId: string): Promise<EnginePublicationRecord> {
+    const client = await this.database.connect();
+    try {
+      return await inTransaction(client, async () => {
+        const transfer = await client.query(`UPDATE transfers SET status = 'EXPORTING', updated_at = NOW()
+          WHERE id = $1 AND status = 'ENGINE_READY' AND expires_at IS NULL`, [transferId]);
+        const file = await client.query<{ original_name: string; storage_key: string; mime_type: string; size_bytes: string; sha256: string }>(
+          `UPDATE transfer_files SET status = 'EXPORTING', updated_at = NOW()
+           WHERE id = $1 AND transfer_id = $2 AND status = 'ENGINE_READY'
+           RETURNING original_name, storage_key, mime_type, size_bytes::text AS size_bytes, sha256`, [fileId, transferId]);
+        if (transfer.rowCount !== 1 || file.rowCount !== 1) throw new Error('Engine publication state transition failed');
+        const row = file.rows[0]!;
+        const sizeBytes = Number(row.size_bytes);
+        if (!Number.isSafeInteger(sizeBytes) || sizeBytes <= 0 || !row.sha256) throw new Error('Engine publication metadata is invalid');
+        return { transferId, fileId, originalName: row.original_name, storageKey: row.storage_key,
+          mimeType: row.mime_type, sizeBytes, sha256: row.sha256 };
+      });
+    } finally { client.release(); }
+  }
+
+  async revertEnginePublication(transferId: string, fileId: string): Promise<void> {
+    const client = await this.database.connect();
+    try {
+      await inTransaction(client, async () => {
+        const transfer = await client.query(`UPDATE transfers SET status = 'ENGINE_READY', updated_at = NOW()
+          WHERE id = $1 AND status = 'EXPORTING'`, [transferId]);
+        const file = await client.query(`UPDATE transfer_files SET status = 'ENGINE_READY', updated_at = NOW()
+          WHERE id = $1 AND transfer_id = $2 AND status = 'EXPORTING'`, [fileId, transferId]);
+        if (transfer.rowCount !== 1 || file.rowCount !== 1) throw new Error('Engine publication rollback transition failed');
+      });
+    } finally { client.release(); }
+  }
+
+  async markEnginePublished(input: EnginePublicationRecord): Promise<CompletedTransfer> {
+    const client = await this.database.connect();
+    try {
+      return await inTransaction(client, async () => {
+        const file = await client.query(`UPDATE transfer_files SET status = 'COMPLETED', updated_at = NOW()
+          WHERE id = $1 AND transfer_id = $2 AND status = 'EXPORTING' AND size_bytes = $3 AND sha256 = $4
+          RETURNING created_at`, [input.fileId, input.transferId, input.sizeBytes, input.sha256]);
+        const transfer = await client.query<{ expires_at: Date }>(`UPDATE transfers SET status = 'READY', verified_at = NOW(),
+          expires_at = NOW() + ttl_seconds * INTERVAL '1 second', updated_at = NOW()
+          WHERE id = $1 AND status = 'EXPORTING' AND engine_release_pending = true RETURNING expires_at`, [input.transferId]);
+        if (file.rowCount !== 1 || transfer.rowCount !== 1) throw new Error('Engine READY transition failed');
+        return { transferId: input.transferId, fileId: input.fileId, storageKey: input.storageKey,
+          originalName: input.originalName, mimeType: input.mimeType, sizeBytes: input.sizeBytes, sha256: input.sha256,
+          createdAt: (file.rows[0] as { created_at: Date }).created_at.toISOString(),
+          expiresAt: transfer.rows[0]!.expires_at.toISOString() };
+      });
+    } finally { client.release(); }
+  }
+
+  async markEngineReleased(transferId: string, fileId: string): Promise<void> {
+    const result = await this.database.query(`UPDATE transfers t SET engine_release_pending = false, updated_at = NOW()
+      FROM transfer_files f WHERE t.id = $1 AND t.status = 'READY' AND t.engine_release_pending = true
+        AND f.id = $2 AND f.transfer_id = t.id`, [transferId, fileId]);
+    if (result.rowCount !== 1) {
+      const check = await this.database.query(`SELECT 1 FROM transfers t JOIN transfer_files f ON f.transfer_id = t.id
+        WHERE t.id = $1 AND f.id = $2 AND t.status = 'READY' AND t.engine_release_pending = false`, [transferId, fileId]);
+      if (check.rowCount !== 1) throw new Error('Engine release acknowledgement could not be persisted');
+    }
   }
 
   async markFailed(transferId: string, fileId: string, failureCode: string): Promise<void> {

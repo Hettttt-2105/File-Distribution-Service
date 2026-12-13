@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, readdir, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
@@ -10,6 +10,7 @@ import { LocalStorageAdapter } from '../src/storage/local-storage.adapter';
 import type { PendingTransferInput, CompletedTransferInput, CompletedTransfer, TransferRepository } from '../src/modules/transfers/transfer.repository';
 import { TransferService } from '../src/modules/transfers/transfer.service';
 import { EngineUploadService } from '../src/modules/transfers/engine-upload.service';
+import { EnginePublicationService } from '../src/modules/transfers/engine-publication.service';
 import type { EngineSupervisor, EngineUploadLease } from '../src/engine/engine-supervisor';
 import { EngineClientError } from '../src/engine/engine-protocol';
 
@@ -65,6 +66,18 @@ class MemoryTransferRepository implements TransferRepository {
     if (row) Object.assign(row, { status: 'ENGINE_READY', sizeBytes: input.sizeBytes, sha256: input.sha256 });
   }
 
+  async beginEnginePublication(transferId: string, fileId: string) {
+    const row = this.rows.get(transferId); if (!row || row.file.fileId !== fileId || row.status !== 'ENGINE_READY') throw new Error('not ENGINE_READY');
+    row.status = 'EXPORTING';
+    return { ...row.file, sizeBytes: row.sizeBytes, sha256: row.sha256! };
+  }
+  async revertEnginePublication(transferId: string): Promise<void> { const row = this.rows.get(transferId); if (row) row.status = 'ENGINE_READY'; }
+  async markEnginePublished(input: CompletedTransferInput): Promise<CompletedTransfer> {
+    const row = this.rows.get(input.transferId); if (row) row.status = 'READY';
+    return this.markCompleted(input);
+  }
+  async markEngineReleased(): Promise<void> {}
+
   async markFailed(transferId: string, _fileId: string, _failureCode: string): Promise<void> {
     const row = this.rows.get(transferId);
     if (row) row.status = 'FAILED';
@@ -101,6 +114,77 @@ afterEach(async () => {
 });
 
 describe('single-file upload flow', () => {
+  async function makeEngineReadyFixture(bytes = Buffer.from('published file')) {
+    const context = await createUploadTestContext();
+    const input: PendingTransferInput = { transferId: randomUUID(), fileId: randomUUID(), originalName: 'fixture.bin',
+      storageKey: randomUUID(), mimeType: 'application/octet-stream', managementTokenHash: 'hash' };
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    await context.repository.createPending(input);
+    await context.repository.markVerifying(input.transferId, input.fileId, bytes.length);
+    await context.repository.markEngineReady({ ...input, sizeBytes: bytes.length, sha256 });
+    const lease: EngineUploadLease = {
+      begin: async () => undefined, chunk: async () => { throw new Error('unused'); }, finalize: async () => undefined,
+      abort: async () => true, status: async (transferId) => ({ transferId, state: 'NOT_FOUND' }), release: () => undefined,
+      export: async (transferId, fileId, metadata, writeChunk) => {
+        await metadata({ transferId, fileId, sizeBytes: BigInt(bytes.length), chunkSize: bytes.length, sha256 });
+        await writeChunk(bytes);
+      },
+      releaseFinalized: async () => true,
+    };
+    return { ...context, input, bytes, sha256, lease };
+  }
+
+  it('publishes a verified export atomically into application storage', async () => {
+    const context = await createUploadTestContext();
+    const bytes = Buffer.from('durable engine export');
+    const digest = createHash('sha256').update(bytes).digest('hex');
+    const key = randomUUID();
+    await context.storage.publishExport(key, bytes.length, digest, async (write) => {
+      await write(bytes.subarray(0, 5));
+      await write(bytes.subarray(5));
+    });
+    expect(await readFile(path.join(context.root, 'final', key))).toEqual(bytes);
+    expect((await context.storage.listArtifacts()).artifacts).toEqual([{ storageKey: key, kind: 'final', modifiedAt: expect.any(Date) }]);
+  });
+
+  it('removes an incomplete export temporary file after digest verification fails', async () => {
+    const context = await createUploadTestContext();
+    const key = randomUUID(); const bytes = Buffer.from('tampered');
+    await expect(context.storage.publishExport(key, bytes.length, '0'.repeat(64), async (write) => write(bytes)))
+      .rejects.toMatchObject({ code: 'ENGINE_EXPORT_INTEGRITY_FAILED' });
+    expect((await context.storage.listArtifacts()).artifacts).toEqual([]);
+  });
+
+  it('never overwrites an existing application final file during export publication', async () => {
+    const context = await createUploadTestContext();
+    const key = randomUUID(); const original = Buffer.from('unrelated final');
+    await context.storage.writeAndVerify(Readable.from([original]), { storageKey: key, maxBytes: 100, onWritten: async () => undefined });
+    const replacement = Buffer.from('replacement');
+    await expect(context.storage.publishExport(key, replacement.length, createHash('sha256').update(replacement).digest('hex'),
+      async (write) => write(replacement))).rejects.toThrow();
+    expect(await readFile(path.join(context.root, 'final', key))).toEqual(original);
+  });
+
+  it('preserves the installed file and EXPORTING metadata when the READY database result is ambiguous', async () => {
+    const fixture = await makeEngineReadyFixture();
+    vi.spyOn(fixture.repository, 'markEnginePublished').mockRejectedValue(new Error('lost database response'));
+    const publication = new EnginePublicationService(fixture.repository, fixture.storage);
+    await expect(publication.publish(fixture.input.transferId, fixture.input.fileId, fixture.lease))
+      .rejects.toMatchObject({ code: 'PUBLICATION_STATE_INDETERMINATE' });
+    expect(fixture.repository.rows.get(fixture.input.transferId)?.status).toBe('EXPORTING');
+    expect(await readFile(path.join(fixture.root, 'final', fixture.input.storageKey))).toEqual(fixture.bytes);
+  });
+
+  it('keeps a READY application file usable when engine artifact release fails', async () => {
+    const fixture = await makeEngineReadyFixture();
+    fixture.lease.releaseFinalized = async () => { throw new Error('engine release unavailable'); };
+    const completed = await new EnginePublicationService(fixture.repository, fixture.storage)
+      .publish(fixture.input.transferId, fixture.input.fileId, fixture.lease);
+    expect(completed.transferId).toBe(fixture.input.transferId);
+    expect(fixture.repository.rows.get(fixture.input.transferId)?.status).toBe('READY');
+    expect(await readFile(path.join(fixture.root, 'final', fixture.input.storageKey))).toEqual(fixture.bytes);
+  });
+
   it('keeps the engine upload route disabled without changing the Node upload route', async () => {
     const context = await createUploadTestContext();
     const response = await request(context.app).post('/api/transfers/upload/engine')
@@ -121,19 +205,27 @@ describe('single-file upload flow', () => {
       status: async (transferId) => ({ transferId, state: 'FINALIZED', expectedFileSize: 4n, chunkSize: 512 * 1024,
         totalChunks: 1n, acceptedChunks: 1n, lastActivityUnixMs: 1n }),
       release: () => undefined,
+      export: async (transferId, fileId, metadata, chunk) => {
+        const bytes = Buffer.from('data');
+        await metadata({ transferId, fileId,
+          sizeBytes: 4n, chunkSize: 4, sha256: createHash('sha256').update(bytes).digest('hex') });
+        await chunk(bytes);
+      },
+      releaseFinalized: async () => true,
     };
     const supervisor = { acquireUploadLease: () => lease } as unknown as EngineSupervisor;
     const engineService = new EngineUploadService(context.repository, 100);
     const app = createApp({ transfers: { service: new TransferService(context.repository, context.storage, { maxUploadBytes: 100 }),
-      maxUploadBytes: 100, engineUpload: { enabled: true, service: engineService, supervisor } } });
+      maxUploadBytes: 100, engineUpload: { enabled: true, service: engineService,
+        publication: new EnginePublicationService(context.repository, context.storage), supervisor } } });
     const bytes = Buffer.from('data');
     const response = await request(app).post('/api/transfers/upload/engine')
       .set('X-File-Size', String(bytes.length)).set('X-File-SHA256', createHash('sha256').update(bytes).digest('hex'))
-      .attach('file', bytes, 'engine.txt').expect(202);
+      .attach('file', bytes, 'engine.txt').expect(201);
     expect(calls).toEqual(['begin', 'chunk:0', 'finalize']);
-    expect(response.body.data).toMatchObject({ state: 'ENGINE_READY', published: false, sizeBytes: 4, managementToken: expect.any(String) });
+    expect(response.body.data).toMatchObject({ state: 'READY', published: true, sizeBytes: 4, managementToken: expect.any(String) });
     expect(response.body.data).not.toHaveProperty('storageKey');
-    expect([...context.repository.rows.values()][0]?.status).toBe('ENGINE_READY');
+    expect([...context.repository.rows.values()][0]?.status).toBe('READY');
   });
 
   it('rejects engine uploads whose content digest differs and confirms abort before marking failed', async () => {
@@ -145,6 +237,7 @@ describe('single-file upload flow', () => {
       abort: async () => { aborted++; return true; },
       status: async (transferId) => ({ transferId, state: 'RECEIVING', expectedFileSize: 4n, chunkSize: 512 * 1024,
         totalChunks: 1n, acceptedChunks: 1n, lastActivityUnixMs: 1n }), release: () => undefined,
+      export: async () => { throw new Error('not reached'); }, releaseFinalized: async () => true,
     };
     const app = createApp({ transfers: { service: new TransferService(context.repository, context.storage, { maxUploadBytes: 100 }),
       maxUploadBytes: 100, engineUpload: { enabled: true, service: new EngineUploadService(context.repository, 100),
@@ -161,6 +254,7 @@ describe('single-file upload flow', () => {
       begin: async () => { throw new EngineClientError('ENGINE_REPORTED_FAILURE', 'private engine message', 9); },
       chunk: async () => { throw new Error('not reached'); }, finalize: async () => undefined,
       abort: async () => true, status: async (transferId) => ({ transferId, state: 'NOT_FOUND' }), release: () => undefined,
+      export: async () => { throw new Error('not reached'); }, releaseFinalized: async () => true,
     };
     const app = createApp({ transfers: { service: new TransferService(context.repository, context.storage, { maxUploadBytes: 100 }),
       maxUploadBytes: 100, engineUpload: { enabled: true, service: new EngineUploadService(context.repository, 100),

@@ -21,6 +21,10 @@ export interface EngineUploadLease {
   finalize(transferId: string, fileId: string): Promise<void>;
   abort(transferId: string, fileId: string): Promise<boolean>;
   status(transferId: string): Promise<EngineTransferStatus>;
+  export(transferId: string, fileId: string,
+    onMetadata: Parameters<AuthenticatedEngineConnection['exportTransfer']>[2],
+    onChunk: Parameters<AuthenticatedEngineConnection['exportTransfer']>[3]): Promise<void>;
+  releaseFinalized(transferId: string, fileId: string): Promise<boolean>;
   release(): void;
 }
 const DEFAULT_DEADLINES: EngineSupervisorDeadlines = {
@@ -134,6 +138,9 @@ export class EngineSupervisor {
       finalize: async (transferId, fileId) => (await current()).finalizeTransfer(transferId, fileId),
       abort: async (transferId, fileId) => (await current()).abortTransfer(transferId, fileId),
       status: async (transferId) => (await current()).getTransferStatus(transferId),
+      export: async (transferId, fileId, onMetadata, onChunk) =>
+        (await current()).exportTransfer(transferId, fileId, onMetadata, onChunk),
+      releaseFinalized: async (transferId, fileId) => (await current()).releaseFinalized(transferId, fileId),
       release: () => { if (!released) { released = true; this.uploadLease = false; } },
     };
   }

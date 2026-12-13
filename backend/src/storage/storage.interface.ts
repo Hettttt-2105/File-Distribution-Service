@@ -35,6 +35,8 @@ export interface StorageInventory {
 
 export interface StorageAdapter {
   writeAndVerify(stream: UploadStream, options: StoreUploadOptions): Promise<StoredUpload>;
+  publishExport(storageKey: string, expectedSize: number, expectedSha256: string,
+    produce: (writeChunk: (chunk: Buffer) => Promise<void>) => Promise<void>): Promise<void>;
   inspectFile(storageKey: string, expectedSize: number): Promise<void>;
   checkFile(storageKey: string, expectedSize: number): Promise<'available' | 'missing' | 'invalid'>;
   openReadStream(storageKey: string, expectedSize: number, range?: ReadRange): Promise<Readable>;

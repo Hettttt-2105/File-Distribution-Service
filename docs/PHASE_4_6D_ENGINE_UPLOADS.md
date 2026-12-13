@@ -1,10 +1,10 @@
 # Relay Phase 4.6D — Engine-backed upload orchestration
 
-**Status:** Implemented in the Node backend; C++ transfer operations from Phases 4.3–4.5 are reused. Publication/export remains unimplemented and is reserved for Phase 4.6E.
+**Status:** Implemented in the Node backend; C++ transfer operations from Phases 4.3–4.5 are reused. Synchronous export and application publication are documented in [Phase 4.6E](PHASE_4_6E_PUBLICATION.md).
 
 ## Request flow and compatibility
 
-The existing `POST /api/transfers/upload` route remains the Node-only compatibility path and keeps its existing multipart contract, including zero-byte support. The new `POST /api/transfers/upload/engine` route is explicitly opt-in through `ENGINE_UPLOADS_ENABLED=true`; it also requires `RELAY_ENGINE_ENABLED=true`, the existing executable and dedicated storage-root configuration, and migrations through `005_engine_ready_transfers.sql`.
+The existing `POST /api/transfers/upload` route remains the Node-only compatibility path and keeps its existing multipart contract, including zero-byte support. The new `POST /api/transfers/upload/engine` route is explicitly opt-in through `ENGINE_UPLOADS_ENABLED=true`; it also requires `RELAY_ENGINE_ENABLED=true`, the existing executable and dedicated storage-root configuration, and migrations through `006_engine_export_publication.sql`.
 
 Engine-backed requests provide `X-File-Size` (positive decimal byte count) and `X-File-SHA256` (64 hexadecimal characters), plus one multipart file part named `file`. Empty files are rejected by this route because the current C++ BEGIN protocol requires a non-zero file size. Limits are the configured `MAX_UPLOAD_BYTES`, C++'s 10 GiB file limit, 512 KiB chunks, and 20,480 chunks. The chunk payload adds 162 bytes of protocol metadata, remaining below the engine's 1 MiB application-payload limit.
 
@@ -34,11 +34,11 @@ Node calculates each chunk SHA-256 and a streaming whole-file SHA-256. It checks
 2. C++ BEGIN creates the private staged session. Chunks are written and durably receipted by C++.
 3. After the multipart parser confirms exactly one valid file and Node verifies declared size and whole-file SHA-256, PostgreSQL moves UPLOADING/PENDING to VERIFYING.
 4. Node requests FINALIZE and independently confirms engine status FINALIZED with matching geometry and complete accepted count. C++ has verified the full digest and owns the private staging artifact.
-5. A PostgreSQL transaction records transfer/file state ENGINE_READY and the verified size/hash. Expiration remains unset. The API returns HTTP 202, `state: ENGINE_READY`, and `published: false`.
+5. A PostgreSQL transaction records transfer/file state ENGINE_READY and the verified size/hash. Expiration remains unset. Phase 4.6E then exports into Node application storage and returns only after a conditional READY transition.
 
-ENGINE_READY is not READY. Existing share and download code remains restricted to public READY rows, which require expiration metadata. No application storage file exists for the engine path, and the response never exposes storage keys or filesystem paths. Node never deletes, exports, or writes the C++ staged artifact.
+ENGINE_READY is not READY. Existing share and download code remains restricted to public READY rows, which require expiration metadata. At the Phase 4.6D boundary no application storage file exists and Node does not directly open or write the engine artifact. Phase 4.6E transfers bytes over the authenticated protocol and publishes them in Node-owned storage; it does not expose storage keys or filesystem paths.
 
-If a failure occurs after BEGIN and before confirmed FINALIZED, Node attempts authenticated ABORT. It marks the DB row FAILED only after removal is acknowledged or status confirms NOT_FOUND; otherwise UPLOADING/VERIFYING metadata is retained for stale-session recovery. If C++ is confirmed FINALIZED but the final DB transaction fails, Node leaves VERIFYING metadata and does not abort or expose the file. Reconciliation/publication of such rows is intentionally deferred to Phase 4.6E. Cleanup protects ENGINE_READY's reserved application storage key and does not treat it as a local-storage orphan; C++'s existing inactivity/checkpoint recovery remains responsible for engine staging lifecycle.
+If a failure occurs after BEGIN and before confirmed FINALIZED, Node attempts authenticated ABORT. It marks the DB row FAILED only after removal is acknowledged or status confirms NOT_FOUND; otherwise UPLOADING/VERIFYING metadata is retained for stale-session recovery. If C++ is confirmed FINALIZED but the final DB transaction fails, Node leaves VERIFYING metadata and does not abort or expose the file. Recovery of that ambiguous pre-ENGINE_READY case is deferred to Phase 4.6F. Cleanup protects ENGINE_READY and EXPORTING application keys; the C++ engine retains its private staging ownership until authenticated release.
 
 ## Verification
 
@@ -51,13 +51,13 @@ $env:RELAY_ENGINE_EXECUTABLE = (Resolve-Path ..\relay-engine\build\relay-engine.
 npm test -- --pool=threads --maxWorkers=1 tests/engine-upload.integration.test.ts
 ```
 
-The test uses temporary engine and application storage roots, checks staged bytes and engine status, then shuts the supervisor down before removing the temporary directories.
+The test uses temporary engine and application storage roots, checks the published application bytes and post-release engine status, then shuts the supervisor down before removing the temporary directories.
 
 ## Boundaries and limitations
 
 - No browser/frontend change: callers must calculate and send the required size and SHA-256 headers themselves.
-- No export/publication, share links, downloads, resume endpoint, parallel chunks, or multiple engine workers are implemented.
+- Export/publication is implemented in Phase 4.6E. Browser resume, parallel chunks, and multiple engine workers are not implemented.
 - Only one active engine upload is admitted and overload is rejected instead of queued.
 - The C++ storage root must be dedicated to this single supervised engine as in Phase 4.6B.
-- The new `ENGINE_READY` DB migration must be applied before enabling engine uploads.
+- Database migrations through `006_engine_export_publication.sql` must be applied before enabling engine uploads with publication.
 - Linux has not been verified by this implementation task unless separately reported by its build results.

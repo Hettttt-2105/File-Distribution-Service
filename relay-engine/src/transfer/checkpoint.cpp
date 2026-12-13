@@ -117,7 +117,7 @@ private:
 bool valid_state(const TransferState state) {
     return state == TransferState::Created || state == TransferState::Receiving ||
            state == TransferState::ReadyToFinalize || state == TransferState::Finalized ||
-           state == TransferState::Failed;
+           state == TransferState::Failed || state == TransferState::Releasing;
 }
 
 common::EngineError validate_checkpoint(const TransferCheckpoint& checkpoint,
@@ -133,9 +133,10 @@ common::EngineError validate_checkpoint(const TransferCheckpoint& checkpoint,
         return checkpoint_error("checkpoint whole-file digest is invalid");
     if (checkpoint.finalized_sha256 && !valid_sha256(*checkpoint.finalized_sha256))
         return checkpoint_error("checkpoint finalized digest is invalid");
-    if ((checkpoint.state == TransferState::Finalized) != checkpoint.finalized_sha256.has_value())
+    const bool finalized_checkpoint = checkpoint.state == TransferState::Finalized || checkpoint.state == TransferState::Releasing;
+    if (finalized_checkpoint != checkpoint.finalized_sha256.has_value())
         return checkpoint_error("checkpoint finalized state and digest disagree");
-    if (checkpoint.state == TransferState::Finalized && checkpoint.metadata.expected_sha256 &&
+    if (finalized_checkpoint && checkpoint.metadata.expected_sha256 &&
         !same_digest(*checkpoint.metadata.expected_sha256, *checkpoint.finalized_sha256))
         return checkpoint_error("finalized checkpoint digest disagrees with expected whole-file digest");
     if ((checkpoint.state == TransferState::Created && !checkpoint.chunks.empty()) ||
@@ -143,7 +144,7 @@ common::EngineError validate_checkpoint(const TransferCheckpoint& checkpoint,
             (checkpoint.chunks.empty() || checkpoint.chunks.size() >= checkpoint.metadata.total_chunks)) ||
         (checkpoint.state == TransferState::ReadyToFinalize &&
             checkpoint.chunks.size() != checkpoint.metadata.total_chunks) ||
-        ((checkpoint.state == TransferState::Finalized || checkpoint.state == TransferState::Failed) &&
+        ((finalized_checkpoint || checkpoint.state == TransferState::Failed) &&
             !checkpoint.chunks.empty()))
         return checkpoint_error("checkpoint state does not agree with its accepted chunk set");
 

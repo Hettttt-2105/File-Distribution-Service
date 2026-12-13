@@ -7,12 +7,14 @@ import { sendSuccess } from '../../utils/api-response';
 import type { UploadStream } from '../../storage/storage.interface';
 import { uploadFileFieldSchema, uploadFilenameSchema } from './transfer.schema';
 import { EngineUploadService, ENGINE_CHUNK_BYTES, type MultipartCompletion } from './engine-upload.service';
+import type { EnginePublicationService } from './engine-publication.service';
 
 export interface EngineUploadControllerDependencies {
   readonly enabled: boolean;
   readonly maxUploadBytes: number;
   readonly uploadTimeoutMs?: number;
   readonly service: EngineUploadService;
+  readonly publication: EnginePublicationService;
   readonly supervisor: EngineSupervisor;
 }
 
@@ -122,8 +124,12 @@ export function createEngineUploadController(dependencies: EngineUploadControlle
           if (uploadError !== undefined) { responded = true; next(uploadError); return; }
           if (parseError !== undefined) { responded = true; next(parseError); return; }
           if (!completedUpload) { responded = true; next(new AppError('A file is required', 400, 'MISSING_FILE')); return; }
+          const published = await dependencies.publication.publish(completedUpload.transferId, completedUpload.fileId, lease);
           responded = true;
-          sendSuccess(res, completedUpload, 'File durably staged by Relay Engine; publication is not yet available', 202);
+          sendSuccess(res, { transferId: published.transferId, fileId: published.fileId,
+            originalName: published.originalName, mimeType: published.mimeType, sizeBytes: published.sizeBytes,
+            sha256: published.sha256, createdAt: published.createdAt, expiresAt: published.expiresAt,
+            state: 'READY', published: true, managementToken: completedUpload.managementToken }, 'File uploaded and ready', 201);
         } catch (error) {
           if (!responded && !req.aborted) { responded = true; next(error); }
         } finally { clearTimeout(deadlineTimer); lease.release(); }

@@ -8,6 +8,7 @@ import { createUploadController } from './transfer.controller';
 import { createEngineUploadController } from './engine-upload.controller';
 import type { EngineSupervisor } from '../../engine/engine-supervisor';
 import { EngineUploadService } from './engine-upload.service';
+import type { EnginePublicationService } from './engine-publication.service';
 import { AppError } from '../../utils/app-error';
 import type { RequestHandler } from 'express';
 
@@ -15,7 +16,7 @@ export interface TransferRouteDependencies {
   readonly service: TransferService;
   readonly maxUploadBytes: number;
   readonly uploadTimeoutMs?: number;
-  readonly engineUpload?: { readonly enabled: boolean; readonly service: EngineUploadService; readonly supervisor: EngineSupervisor };
+  readonly engineUpload?: { readonly enabled: boolean; readonly service: EngineUploadService; readonly publication: EnginePublicationService; readonly supervisor: EngineSupervisor };
 }
 
 function defaultDependencies(): TransferRouteDependencies {

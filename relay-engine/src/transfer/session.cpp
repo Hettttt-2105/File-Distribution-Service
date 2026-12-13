@@ -204,6 +204,11 @@ common::EngineError TransferSessionStore::recover() {
         if (sessions_.contains(ref.transfer_id))
             return fail(error(common::ErrorCode::Conflict, "multiple checkpoints claim the same transfer ID"));
         if (!staged_keys.contains(storage_key(ref))) {
+            if (checkpoint.state == TransferState::Releasing) {
+                result = storage_->remove_checkpoint(ref.transfer_id, ref.file_id);
+                if (!result.ok()) return fail(result);
+                continue;
+            }
             if (checkpoint.state != TransferState::Failed &&
                 !(checkpoint.state == TransferState::Created && checkpoint.chunks.empty()))
                 return fail(error(common::ErrorCode::StorageError,
@@ -251,7 +256,7 @@ common::EngineError TransferSessionStore::recover() {
             if (!result.ok()) return fail(result);
             receipts_valid = same_digest(whole_hash, *checkpoint.metadata.expected_sha256);
         }
-        if (receipts_valid && checkpoint.state == TransferState::Finalized) {
+        if (receipts_valid && (checkpoint.state == TransferState::Finalized || checkpoint.state == TransferState::Releasing)) {
             std::string whole_hash;
             result = storage_->sha256_file(ref.transfer_id, ref.file_id, whole_hash);
             if (!result.ok()) return fail(result);
@@ -429,7 +434,7 @@ common::EngineError TransferSessionStore::handle(
             chunk->payload_length > config_.max_chunk_bytes || config_.max_payload_bytes < 163 ||
             chunk->payload_length > config_.max_payload_bytes - 162)
             return reject(common::ErrorCode::InvalidArgument, "invalid chunk request metadata");
-        if (session.state == TransferState::Finalized || session.state == TransferState::Failed)
+        if (session.state == TransferState::Finalized || session.state == TransferState::Releasing || session.state == TransferState::Failed)
             return reject(common::ErrorCode::InvalidState, "transfer is not accepting chunks");
         if (chunk->chunk_index >= session.total_chunks ||
             chunk->chunk_index > (session.file_size - 1) / session.chunk_size)
@@ -522,7 +527,7 @@ common::EngineError TransferSessionStore::handle(
         auto& session = found->second;
         if (finalize->file_id != session.file_id) return error(common::ErrorCode::InvalidArgument, "file ID does not match transfer");
         if (session.state == TransferState::Failed) return error(common::ErrorCode::InvalidState, "failed transfer cannot be finalized");
-        if (session.state == TransferState::Finalized) {
+        if (session.state == TransferState::Finalized || session.state == TransferState::Releasing) {
             response = FinalizeTransferAck{session.transfer_id, session.file_id, true, 0}; return {};
         }
         if (session.accepted_chunks.size() != session.total_chunks) {
@@ -572,7 +577,7 @@ common::EngineError TransferSessionStore::handle(
         const auto found = sessions_.find(abort->transfer_id);
         if (found == sessions_.end()) return error(common::ErrorCode::InvalidState, "transfer session does not exist");
         if (found->second.file_id != abort->file_id) return error(common::ErrorCode::InvalidArgument, "file ID does not match transfer");
-        if (found->second.state == TransferState::Finalized)
+        if (found->second.state == TransferState::Finalized || found->second.state == TransferState::Releasing)
             return error(common::ErrorCode::InvalidState, "finalized staging file cannot be aborted");
         TransferSession failed;
         try { failed = found->second; } catch (const std::bad_alloc&) { return error(common::ErrorCode::ResourceExhausted, "unable to persist aborted state"); }
@@ -602,9 +607,91 @@ std::optional<TransferStatus> TransferSessionStore::status(const std::string_vie
     if (found == sessions_.end()) return std::nullopt;
     const auto& session = found->second;
     std::uint64_t accepted = static_cast<std::uint64_t>(session.accepted_chunks.size());
-    if (session.state == TransferState::Finalized) accepted = session.total_chunks;
-    return TransferStatus{static_cast<std::uint8_t>(session.state), session.file_size, session.chunk_size,
+    if (session.state == TransferState::Finalized || session.state == TransferState::Releasing) accepted = session.total_chunks;
+    const auto public_state = session.state == TransferState::Releasing ? TransferState::Finalized : session.state;
+    return TransferStatus{static_cast<std::uint8_t>(public_state), session.file_size, session.chunk_size,
         session.total_chunks, accepted, unix_milliseconds(session.last_activity_at)};
+}
+
+common::EngineError TransferSessionStore::begin_export(const std::string_view transfer_id,
+    const std::string_view file_id, ExportMetadata& metadata) {
+    std::lock_guard lock{mutex_};
+    const auto found = sessions_.find(std::string{transfer_id});
+    if (found == sessions_.end()) return error(common::ErrorCode::InvalidState, "finalized transfer does not exist");
+    const auto& session = found->second;
+    if (session.file_id != file_id) return error(common::ErrorCode::InvalidArgument, "file ID does not match transfer");
+    if (session.state != TransferState::Finalized || !session.finalized_sha256)
+        return error(common::ErrorCode::InvalidState, "only finalized transfers can be exported");
+    ExportMetadata candidate;
+    try {
+        candidate = {session.transfer_id, session.file_id, *session.finalized_sha256, session.file_size};
+        ++export_leases_[session.transfer_id];
+        metadata = std::move(candidate);
+    } catch (const std::bad_alloc&) {
+        return error(common::ErrorCode::ResourceExhausted, "unable to acquire export lease");
+    }
+    return {};
+}
+
+common::EngineError TransferSessionStore::read_export_chunk(const std::string_view transfer_id,
+    const std::string_view file_id, const std::uint64_t offset, const std::span<std::byte> bytes) {
+    std::lock_guard lock{mutex_};
+    const auto found = sessions_.find(std::string{transfer_id});
+    const auto lease = export_leases_.find(std::string{transfer_id});
+    if (found == sessions_.end() || lease == export_leases_.end() || lease->second == 0)
+        return error(common::ErrorCode::InvalidState, "export lease is not active");
+    const auto& session = found->second;
+    if (session.file_id != file_id || session.state != TransferState::Finalized)
+        return error(common::ErrorCode::InvalidArgument, "export identifiers or state changed");
+    if (offset > session.file_size || bytes.size() > session.file_size - offset)
+        return error(common::ErrorCode::InvalidArgument, "export range is outside the finalized file");
+    if (storage_ == nullptr) return error(common::ErrorCode::InvalidState, "export storage is unavailable");
+    return storage_->read_at(session.transfer_id, session.file_id, offset, bytes);
+}
+
+void TransferSessionStore::end_export(const std::string_view transfer_id, const std::string_view file_id) noexcept {
+    std::lock_guard lock{mutex_};
+    const auto session = std::find_if(sessions_.begin(), sessions_.end(), [transfer_id](const auto& entry) {
+        return entry.first == transfer_id;
+    });
+    if (session == sessions_.end() || session->second.file_id != file_id) return;
+    const auto lease = export_leases_.find(session->first);
+    if (lease == export_leases_.end()) return;
+    if (lease->second <= 1) export_leases_.erase(lease); else --lease->second;
+}
+
+common::EngineError TransferSessionStore::release_finalized(const std::string_view transfer_id,
+    const std::string_view file_id, bool& removed) {
+    std::lock_guard lock{mutex_};
+    removed = false;
+    const auto found = sessions_.find(std::string{transfer_id});
+    if (found == sessions_.end()) { removed = true; return {}; }
+    auto& session = found->second;
+    if (session.file_id != file_id) return error(common::ErrorCode::InvalidArgument, "file ID does not match transfer");
+    if (session.state != TransferState::Finalized && session.state != TransferState::Releasing)
+        return error(common::ErrorCode::InvalidState, "only finalized transfers can be released");
+    if (export_leases_.contains(session.transfer_id))
+        return error(common::ErrorCode::Conflict, "finalized transfer has an active export lease");
+    if (storage_ != nullptr) {
+        if (session.state == TransferState::Finalized) {
+            TransferSession releasing;
+            try { releasing = session; } catch (const std::bad_alloc&) {
+                return error(common::ErrorCode::ResourceExhausted, "unable to persist finalized release intent");
+            }
+            releasing.state = TransferState::Releasing;
+            const auto persist_error = persist_locked(releasing);
+            if (!persist_error.ok()) return persist_error;
+            session = std::move(releasing);
+        }
+        auto result = storage_->remove_staging_file(session.transfer_id, session.file_id);
+        if (!result.ok()) return result;
+        result = storage_->remove_checkpoint(session.transfer_id, session.file_id);
+        if (!result.ok()) return result;
+    }
+    total_expected_bytes_ -= session.file_size;
+    sessions_.erase(found);
+    removed = true;
+    return {};
 }
 
 } // namespace relay::transfer

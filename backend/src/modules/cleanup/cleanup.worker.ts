@@ -120,7 +120,7 @@ export class CleanupWorker {
           }
 
           const expired = isExpired(record, now);
-          if (record.transferStatus === 'ENGINE_READY') {
+          if (record.transferStatus === 'ENGINE_READY' || record.transferStatus === 'EXPORTING') {
             // This key is a reserved application key; the actual staged artifact is engine-owned.
             protectedKeys.add(record.storageKey);
             continue;

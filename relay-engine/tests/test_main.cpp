@@ -308,6 +308,16 @@ void test_frame_codec() {
     check(decoded.operation == relay::transport::Operation::Ping, "opcode survives frame round trip");
     check(decoded.payload == frame.payload, "payload survives frame round trip");
 
+    relay::transport::Frame export_frame;
+    export_frame.protocol_version = relay::transport::kAuthenticatedProtocolVersion;
+    export_frame.operation = relay::transport::Operation::ExportRequest;
+    export_frame.request_id = 77;
+    export_frame.payload = {std::byte{1}};
+    check(relay::transport::encode_frame(export_frame, 1024, encoded).ok() &&
+              relay::transport::decode_frame(encoded, 1024, decoded).ok() &&
+              decoded.operation == relay::transport::Operation::ExportRequest && decoded.request_id == 77,
+          "authenticated export opcode is accepted by frame serialization");
+
     auto malformed = encoded;
     malformed[0] = std::byte{'X'};
     check(!relay::transport::decode_frame(malformed, 1024, decoded).ok(), "invalid magic is rejected");
@@ -588,6 +598,9 @@ void test_storage_engine() {
     const auto begin_result = store.handle(uppercase_begin, response);
     check(begin_result.ok(), "storage-backed transfer creates a staging file");
     report_error("storage-backed BEGIN failed", begin_result);
+    ExportMetadata premature_export;
+    check(!store.begin_export(kTransferId, kFileId, premature_export).ok(),
+          "export is rejected before the transfer is finalized");
     relay::common::EngineError duplicate_begin_result;
     if (begin_result.ok()) {
         duplicate_begin_result = store.handle(begin, response);
@@ -740,6 +753,59 @@ void test_storage_engine() {
     std::vector<std::byte> assembled(whole_bytes.size());
     check(storage.read_at(kTransferId, kFileId, 0, assembled).ok() && assembled == whole_bytes,
           "positioned writes reconstruct the exact file contents");
+    const auto range_error = storage.write_at(kTransferId, kFileId, std::numeric_limits<std::uint64_t>::max(), whole_bytes);
+    check(range_error.code == relay::common::ErrorCode::InvalidArgument,
+          "positioned write rejects overflow-shaped offset without wrapping");
+    ExportMetadata export_metadata;
+    check(store.begin_export(kTransferId, kFileId, export_metadata).ok() && export_metadata.file_size == whole_bytes.size() &&
+              export_metadata.sha256 == whole_hash,
+          "finalized transfer export returns verified identity and metadata");
+    bool released_during_export = false;
+    check(!store.release_finalized(kTransferId, kFileId, released_during_export).ok() && !released_during_export,
+          "active export lease prevents finalized artifact release");
+    std::vector<std::byte> export_bytes(whole_bytes.size());
+    check(store.read_export_chunk(kTransferId, kFileId, 0, export_bytes).ok() && export_bytes == whole_bytes,
+          "export reads the exact finalized bytes through bounded positioned I/O");
+    store.end_export(kTransferId, kFileId);
+    bool released = false;
+    check(store.release_finalized(kTransferId, kFileId, released).ok() && released,
+          "finalized artifact release succeeds after export lease ends");
+    bool repeated_release = false;
+    check(store.release_finalized(kTransferId, kFileId, repeated_release).ok() && repeated_release,
+          "repeated finalized artifact release is idempotent");
+
+    const std::string release_transfer = "123e4567-e89b-12d3-a456-426614174060";
+    const std::string release_file = "123e4567-e89b-12d3-a456-426614174061";
+    TempDirectory release_root;
+    auto release_config = relay::engine::EngineConfig{};
+    release_config.storage_root = release_root.path().string();
+    {
+        CountingStorage release_storage{release_root.path()};
+        TransferSessionStore release_store{release_config, &release_storage};
+        auto release_bytes = bytes_from("release");
+        std::string release_hash;
+        check(relay::storage::sha256_bytes(release_bytes, release_hash).ok(), "release recovery digest is calculated");
+        check(release_store.handle(BeginTransfer{release_transfer, release_file, 7, 7, 1, release_hash}, response).ok(),
+              "release recovery session begins");
+        check(release_store.handle(ChunkData{release_transfer, release_file, 0, 0, 7, release_hash, release_bytes}, response).ok() &&
+              release_store.handle(FinalizeTransfer{release_transfer, release_file}, response).ok(),
+              "release recovery session finalizes");
+        release_storage.fail_remove = true;
+        bool not_removed = false;
+        check(!release_store.release_finalized(release_transfer, release_file, not_removed).ok() &&
+                  release_store.state(release_transfer) == TransferState::Releasing,
+              "failed physical deletion retains a durable RELEASING intent");
+    }
+    {
+        CountingStorage recovered_storage{release_root.path()};
+        TransferSessionStore recovered_store{release_config, &recovered_storage};
+        check(recovered_store.recover().ok() && recovered_store.state(release_transfer) == TransferState::Releasing,
+              "process recovery restores a pending finalized-artifact release");
+        bool recovered_release = false;
+        check(recovered_store.release_finalized(release_transfer, release_file, recovered_release).ok() && recovered_release &&
+                  !std::filesystem::exists(recovered_storage.staging_path(release_transfer, release_file)),
+              "recovered release removes only its associated artifact and checkpoint");
+    }
 
     const std::string bad_whole_transfer = "123e4567-e89b-12d3-a456-426614174020";
     const std::string bad_whole_file = "123e4567-e89b-12d3-a456-426614174021";
@@ -772,9 +838,6 @@ void test_storage_engine() {
     check(store.cleanup_inactive().ok() && !std::filesystem::exists(storage.staging_path(corrupted_transfer, corrupted_file)),
           "failed corrupted session cleanup removes its staging file");
 
-    const auto range_error = storage.write_at(kTransferId, kFileId, std::numeric_limits<std::uint64_t>::max(), whole_bytes);
-    check(range_error.code == relay::common::ErrorCode::InvalidArgument,
-          "positioned write rejects overflow-shaped offset without wrapping");
 #ifndef _WIN32
     TempDirectory symlink_root;
     TempDirectory outside;

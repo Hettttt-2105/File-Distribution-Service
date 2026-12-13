@@ -6,7 +6,7 @@ const VERSION = 2;
 const AUTH_DEADLINE_MS = 2_000;
 const IO_DEADLINE_MS = 2_000;
 const TRANSFER_IO_DEADLINE_MS = 30_000;
-const MAX_BUFFERED_FRAME_BYTES = 1_048_576 + HEADER_SIZE;
+const MAX_BUFFERED_FRAME_BYTES = 2 * (1_048_576 + HEADER_SIZE);
 const CONTEXT = Buffer.from('relay-loopback-tcp', 'utf8');
 
 export type EngineTransferStatus =
@@ -33,7 +33,7 @@ class ByteReader {
   private failure: Error | undefined;
   private waiters: Array<() => void> = [];
 
-  constructor(socket: Socket) {
+  constructor(private readonly socket: Socket) {
     socket.on('data', (chunk: Buffer) => {
       if (chunk.length > MAX_BUFFERED_FRAME_BYTES || this.buffered.length + chunk.length > MAX_BUFFERED_FRAME_BYTES) {
         this.failure = new Error('engine frame exceeds receive buffer limit');
@@ -50,6 +50,8 @@ class ByteReader {
   }
 
   private notify(): void { for (const wake of this.waiters.splice(0)) wake(); }
+  pause(): void { this.socket.pause(); }
+  resume(): void { this.socket.resume(); }
 
   async readExactly(size: number, deadline: number): Promise<Buffer> {
     while (this.buffered.length < size) {
@@ -263,6 +265,78 @@ export class AuthenticatedEngineConnection {
     });
   }
 
+  async exportTransfer(transferId: string, fileId: string,
+    onMetadata: (value: { transferId: string; fileId: string; sizeBytes: bigint; chunkSize: number; sha256: string }) => Promise<void>,
+    onChunk: (bytes: Buffer) => Promise<void>): Promise<void> {
+    validateTransferIdentity(transferId, fileId);
+    const expectedTransfer = transferId.toLowerCase(); const expectedFile = fileId.toLowerCase();
+    const payload = Buffer.concat([stringField(expectedTransfer), stringField(expectedFile)]);
+    await this.withExclusive(async () => {
+      const deadline = Date.now() + TRANSFER_IO_DEADLINE_MS * 30;
+      const id = this.requestId++ >>> 0;
+      await write(this.socket, frame(0x1b, id, payload), deadline);
+      const metaFrame = await readFrame(this.reader, deadline);
+      if (metaFrame.version !== VERSION || metaFrame.requestId !== id) throw new Error('export metadata frame mismatch');
+      if (metaFrame.opcode === 0x16) throw engineFailure(metaFrame.payload);
+      if (metaFrame.opcode !== 0x1c) throw new Error('unexpected export metadata opcode');
+      const meta = new PayloadReader(metaFrame.payload);
+      const transfer = meta.string(36).toLowerCase(); const file = meta.string(36).toLowerCase();
+      const sizeBytes = meta.u64(); const chunkSize = meta.u32(); const sha256 = meta.string(64).toLowerCase();
+      if (!meta.done() || transfer !== expectedTransfer || file !== expectedFile || sizeBytes <= 0n ||
+          chunkSize <= 0 || chunkSize > 524_288 || !/^[a-f0-9]{64}$/.test(sha256))
+        throw new Error('invalid export metadata');
+      await onMetadata({ transferId: transfer, fileId: file, sizeBytes, chunkSize, sha256 });
+      let offset = 0n;
+      while (offset < sizeBytes) {
+        const packet = await readFrame(this.reader, deadline);
+        if (packet.version !== VERSION || packet.requestId !== id) throw new Error('export chunk frame mismatch');
+        if (packet.opcode === 0x16) throw engineFailure(packet.payload);
+        if (packet.opcode !== 0x1d) throw new Error('unexpected export data opcode');
+        const reader = new PayloadReader(packet.payload);
+        const chunkTransfer = reader.string(36).toLowerCase(); const chunkFile = reader.string(36).toLowerCase();
+        const chunkOffset = reader.u64(); const length = reader.u32();
+        const expectedLength = Number((sizeBytes - offset) < BigInt(chunkSize) ? sizeBytes - offset : BigInt(chunkSize));
+        if (chunkTransfer !== expectedTransfer || chunkFile !== expectedFile || chunkOffset !== offset ||
+            length !== expectedLength || length === 0 || reader.remaining() !== length)
+          throw new Error('export chunk ordering, identity, or length is invalid');
+        const bytes = reader.raw(length);
+        if (!reader.done()) throw new Error('trailing export chunk bytes');
+        this.reader.pause();
+        try { await onChunk(bytes); } finally { this.reader.resume(); }
+        offset += BigInt(length);
+      }
+      const complete = await readFrame(this.reader, deadline);
+      if (complete.version !== VERSION || complete.requestId !== id || complete.opcode !== 0x1e)
+        throw new Error('export completion frame is missing or unexpected');
+      const done = new PayloadReader(complete.payload);
+      if (done.string(36).toLowerCase() !== expectedTransfer || done.string(36).toLowerCase() !== expectedFile ||
+          done.u64() !== sizeBytes || done.string(64).toLowerCase() !== sha256 || !done.done())
+        throw new Error('export completion metadata does not match its header');
+      const ackPayload = Buffer.concat([stringField(expectedTransfer), stringField(expectedFile), u64(sizeBytes), stringField(sha256)]);
+      await write(this.socket, frame(0x21, id, ackPayload), deadline);
+      const ack = await readFrame(this.reader, deadline);
+      if (ack.version !== VERSION || ack.requestId !== id || ack.opcode !== 0x22 || !ack.payload.equals(ackPayload))
+        throw new Error('engine did not confirm the export completion acknowledgement');
+    });
+  }
+
+  async releaseFinalized(transferId: string, fileId: string): Promise<boolean> {
+    validateTransferIdentity(transferId, fileId);
+    const transfer = transferId.toLowerCase(); const file = fileId.toLowerCase();
+    const payload = Buffer.concat([stringField(transfer), stringField(file)]);
+    return this.withExclusive(async () => {
+      const response = await this.exchange(0x1f, undefined, payload, TRANSFER_IO_DEADLINE_MS);
+      if (response.opcode === 0x16) throw engineFailure(response.payload);
+      if (response.opcode !== 0x20) throw new Error('unexpected RELEASE_FINALIZED response');
+      const reader = new PayloadReader(response.payload);
+      if (reader.string(36).toLowerCase() !== transfer || reader.string(36).toLowerCase() !== file)
+        throw new Error('RELEASE_FINALIZED acknowledgement identity mismatch');
+      const removed = reader.u8();
+      if (removed !== 1 || !reader.done()) throw new Error('RELEASE_FINALIZED was not confirmed');
+      return true;
+    });
+  }
+
   destroy(): void { this.socket.destroy(); }
   get connected(): boolean { return !this.socket.destroyed; }
   onDisconnect(callback: () => void): void {
@@ -324,6 +398,8 @@ class PayloadReader {
   u16(): number { return this.take(2).readUInt16BE(0); }
   u32(): number { return this.take(4).readUInt32BE(0); }
   u64(): bigint { return this.take(8).readBigUInt64BE(0); }
+  raw(size: number): Buffer { return this.take(size); }
+  remaining(): number { return this.payload.length - this.offset; }
   done(): boolean { return this.offset === this.payload.length; }
 }
 function engineFailure(payload: Buffer): EngineClientError {

@@ -150,6 +150,15 @@ describe('cleanup and recovery worker', () => {
     await expect(readdir(path.join(root, 'final'))).resolves.toContain(key);
   });
 
+  it('protects an EXPORTING file key for ambiguous publication reconciliation', async () => {
+    const { root, worker, repository, storage } = await makeContext();
+    const key = await store(storage);
+    const id = addRecord(repository, key, 'EXPORTING', old(), null, 'EXPORTING');
+    await worker.runOnce();
+    expect(repository.records.get(id)?.transferStatus).toBe('EXPORTING');
+    await expect(readdir(path.join(root, 'final'))).resolves.toContain(key);
+  });
+
   it.each(['UPLOADING', 'VERIFYING'])('recovers stale %s rows before removing their storage files', async (status) => {
     const { root, storage, repository, worker } = await makeContext();
     const key = await store(storage);

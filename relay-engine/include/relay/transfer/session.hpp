@@ -40,6 +40,11 @@ struct TransferStatus {
     std::uint64_t last_activity_unix_ms{};
 };
 
+struct ExportMetadata {
+    std::string transfer_id, file_id, sha256;
+    std::uint64_t file_size{};
+};
+
 class TransferSessionStore {
 public:
     explicit TransferSessionStore(engine::EngineConfig config = {}, storage::IStorage* storage = nullptr);
@@ -48,6 +53,11 @@ public:
     [[nodiscard]] common::EngineError recover();
     [[nodiscard]] std::optional<TransferState> state(std::string_view transfer_id) const;
     [[nodiscard]] std::optional<TransferStatus> status(std::string_view transfer_id) const;
+    [[nodiscard]] common::EngineError begin_export(std::string_view transfer_id, std::string_view file_id, ExportMetadata& metadata);
+    [[nodiscard]] common::EngineError read_export_chunk(std::string_view transfer_id, std::string_view file_id,
+        std::uint64_t offset, std::span<std::byte> bytes);
+    void end_export(std::string_view transfer_id, std::string_view file_id) noexcept;
+    [[nodiscard]] common::EngineError release_finalized(std::string_view transfer_id, std::string_view file_id, bool& removed);
 private:
     [[nodiscard]] common::EngineError cleanup_inactive_locked(std::chrono::steady_clock::time_point now);
     [[nodiscard]] common::EngineError persist_locked(const TransferSession& session);
@@ -61,6 +71,7 @@ private:
     bool recovery_attempted_{false};
     common::EngineError recovery_result_{};
     std::unordered_map<std::string, TransferSession> sessions_;
+    std::unordered_map<std::string, std::size_t> export_leases_;
 };
 
 } // namespace relay::transfer

@@ -113,7 +113,8 @@ class PostgresCleanupSession implements CleanupSession {
 
   async deleteExpiredTransfer(transferId: string): Promise<boolean> {
     const result = await this.client.query(
-      `DELETE FROM transfers WHERE id = $1 AND status = 'READY' AND expires_at <= NOW()`,
+      `DELETE FROM transfers WHERE id = $1 AND status = 'READY' AND expires_at <= NOW()
+         AND engine_release_pending = false`,
       [transferId]
     );
     return result.rowCount === 1;

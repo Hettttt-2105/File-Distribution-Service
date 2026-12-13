@@ -10,6 +10,7 @@ import { EngineSupervisor } from './engine/engine-supervisor';
 import { PostgresTransferRepository } from './modules/transfers/transfer.repository';
 import { TransferService } from './modules/transfers/transfer.service';
 import { EngineUploadService } from './modules/transfers/engine-upload.service';
+import { EnginePublicationService } from './modules/transfers/engine-publication.service';
 import { LocalStorageAdapter as TransferStorageAdapter } from './storage/local-storage.adapter';
 
 const SHUTDOWN_TIMEOUT_MS = 10_000;
@@ -35,7 +36,9 @@ async function startServer(): Promise<void> {
     maxUploadBytes: env.maxUploadBytes,
     uploadTimeoutMs: env.uploadTimeoutMs,
     engineUpload: { enabled: env.engineUploadsEnabled,
-      service: new EngineUploadService(new PostgresTransferRepository(), env.maxUploadBytes), supervisor: engineSupervisor },
+      service: new EngineUploadService(new PostgresTransferRepository(), env.maxUploadBytes),
+      publication: new EnginePublicationService(new PostgresTransferRepository(), new TransferStorageAdapter(path.resolve(process.cwd(), env.storageRoot))),
+      supervisor: engineSupervisor },
   } });
   const cleanupWorker = new CleanupWorker(
     new PostgresCleanupRepository(),

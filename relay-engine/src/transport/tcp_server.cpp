@@ -10,10 +10,32 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 #include <openssl/crypto.h>
 
 namespace relay::transport {
 namespace {
+bool read_id_pair(const std::vector<std::byte>& payload, std::string& transfer, std::string& file) {
+    if (payload.size() < 76 || payload.size() != 76 || payload[0] != std::byte{0} || payload[1] != std::byte{36} ||
+        payload[38] != std::byte{0} || payload[39] != std::byte{36}) return false;
+    transfer.assign(reinterpret_cast<const char*>(payload.data() + 2), 36);
+    file.assign(reinterpret_cast<const char*>(payload.data() + 40), 36);
+    return transfer::valid_identifier(transfer) && transfer::valid_identifier(file);
+}
+void append_u16(std::vector<std::byte>& out, std::uint16_t value) {
+    out.push_back(static_cast<std::byte>(value >> 8U)); out.push_back(static_cast<std::byte>(value));
+}
+void append_u32(std::vector<std::byte>& out, std::uint32_t value) {
+    for (int shift = 24; shift >= 0; shift -= 8) out.push_back(static_cast<std::byte>(value >> shift));
+}
+void append_u64(std::vector<std::byte>& out, std::uint64_t value) {
+    for (int shift = 56; shift >= 0; shift -= 8) out.push_back(static_cast<std::byte>(value >> shift));
+}
+void append_string(std::vector<std::byte>& out, std::string_view value) {
+    append_u16(out, static_cast<std::uint16_t>(value.size()));
+    const auto bytes = std::as_bytes(std::span{value.data(), value.size()});
+    out.insert(out.end(), bytes.begin(), bytes.end());
+}
 }
 
 TcpServer::TcpServer(engine::EngineConfig config, std::optional<AuthenticationSecret> secret)
@@ -245,6 +267,126 @@ common::EngineError TcpServer::serve_client(TcpSocket& client) {
             }
             stop_requested_.store(true);
             return {};
+        }
+
+        if (request.operation == Operation::ExportRequest || request.operation == Operation::ReleaseFinalized) {
+            if (!config_.authenticated_service_mode) {
+                return {common::ErrorCode::ProtocolError, "artifact operations require authenticated service mode"};
+            }
+            std::string transfer_id, file_id;
+            if (!read_id_pair(request.payload, transfer_id, file_id)) {
+                auto rejected = make_error_frame(request.request_id, common::ErrorCode::ProtocolError,
+                    "malformed artifact operation identifiers");
+                rejected.protocol_version = request.protocol_version;
+                const auto sent = detail::send_frame(client, rejected, config_.max_payload_bytes, timeout);
+                if (!sent.ok()) return sent;
+                if (++consecutive_invalid_requests >= config_.max_invalid_requests_per_connection)
+                    return {common::ErrorCode::ProtocolError, "too many consecutive invalid requests"};
+                continue;
+            }
+            if (request.operation == Operation::ReleaseFinalized) {
+                bool removed = false;
+                const auto result = transfers_.release_finalized(transfer_id, file_id, removed);
+                Frame response; response.protocol_version = request.protocol_version; response.request_id = request.request_id;
+                if (!result.ok()) {
+                    transfer::ApplicationMessage error_message = transfer::TransferError{result.code, result.message};
+                    response.operation = Operation::TransferError;
+                    const auto encoded = transfer::encode_application_message(error_message, config_, response.payload);
+                    if (!encoded.ok()) return encoded;
+                    ++consecutive_invalid_requests;
+                } else {
+                    response.operation = Operation::ReleaseFinalizedAck;
+                    append_string(response.payload, transfer_id); append_string(response.payload, file_id);
+                    response.payload.push_back(removed ? std::byte{1} : std::byte{0});
+                    consecutive_invalid_requests = 0;
+                }
+                const auto sent = detail::send_frame(client, response, config_.max_payload_bytes, timeout);
+                if (!sent.ok()) return sent;
+                if (consecutive_invalid_requests >= config_.max_invalid_requests_per_connection)
+                    return {common::ErrorCode::ProtocolError, "too many consecutive invalid requests"};
+                continue;
+            }
+
+            transfer::ExportMetadata metadata;
+            const auto begin_error = transfers_.begin_export(transfer_id, file_id, metadata);
+            if (!begin_error.ok()) {
+                transfer::ApplicationMessage error_message = transfer::TransferError{begin_error.code, begin_error.message};
+                Frame response; response.protocol_version = request.protocol_version; response.request_id = request.request_id;
+                response.operation = Operation::TransferError;
+                const auto encoded = transfer::encode_application_message(error_message, config_, response.payload);
+                if (!encoded.ok()) return encoded;
+                const auto sent = detail::send_frame(client, response, config_.max_payload_bytes, timeout);
+                if (!sent.ok()) return sent;
+                if (++consecutive_invalid_requests >= config_.max_invalid_requests_per_connection)
+                    return {common::ErrorCode::ProtocolError, "too many consecutive invalid requests"};
+                continue;
+            }
+            struct ExportLeaseGuard {
+                transfer::TransferSessionStore& store; const std::string& transfer_id; const std::string& file_id;
+                ~ExportLeaseGuard() { store.end_export(transfer_id, file_id); }
+            } guard{transfers_, transfer_id, file_id};
+
+            const auto chunk_size = std::min<std::uint32_t>(config_.max_chunk_bytes,
+                config_.max_payload_bytes > 88 ? static_cast<std::uint32_t>(config_.max_payload_bytes - 88) : 0U);
+            if (chunk_size == 0) return {common::ErrorCode::InvalidConfiguration, "payload limit is too small for export"};
+            Frame meta; meta.protocol_version = request.protocol_version; meta.request_id = request.request_id;
+            meta.operation = Operation::ExportMetadata;
+            append_string(meta.payload, metadata.transfer_id); append_string(meta.payload, metadata.file_id);
+            append_u64(meta.payload, metadata.file_size); append_u32(meta.payload, chunk_size); append_string(meta.payload, metadata.sha256);
+            auto sent = detail::send_frame(client, meta, config_.max_payload_bytes, timeout);
+            if (!sent.ok()) return sent;
+            std::uint64_t offset = 0;
+            while (offset < metadata.file_size && !stop_requested_.load()) {
+                const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(chunk_size, metadata.file_size - offset));
+                std::vector<std::byte> bytes;
+                try { bytes.resize(count); } catch (const std::bad_alloc&) {
+                    return {common::ErrorCode::ResourceExhausted, "unable to allocate bounded export frame"};
+                }
+                const auto read_error = transfers_.read_export_chunk(transfer_id, file_id, offset, bytes);
+                if (!read_error.ok()) {
+                    transfer::ApplicationMessage error_message = transfer::TransferError{read_error.code, read_error.message};
+                    Frame error_response; error_response.protocol_version = request.protocol_version;
+                    error_response.request_id = request.request_id; error_response.operation = Operation::TransferError;
+                    const auto encoded = transfer::encode_application_message(error_message, config_, error_response.payload);
+                    if (!encoded.ok()) return encoded;
+                    (void)detail::send_frame(client, error_response, config_.max_payload_bytes, timeout);
+                    return read_error;
+                }
+                Frame chunk; chunk.protocol_version = request.protocol_version; chunk.request_id = request.request_id;
+                chunk.operation = Operation::ExportChunk;
+                append_string(chunk.payload, transfer_id); append_string(chunk.payload, file_id);
+                append_u64(chunk.payload, offset); append_u32(chunk.payload, static_cast<std::uint32_t>(count));
+                chunk.payload.insert(chunk.payload.end(), bytes.begin(), bytes.end());
+                sent = detail::send_frame(client, chunk, config_.max_payload_bytes, timeout);
+                if (!sent.ok()) return sent;
+                offset += count;
+            }
+            if (stop_requested_.load()) return {common::ErrorCode::Disconnected, "export interrupted by shutdown"};
+            Frame complete; complete.protocol_version = request.protocol_version; complete.request_id = request.request_id;
+            complete.operation = Operation::ExportComplete;
+            append_string(complete.payload, transfer_id); append_string(complete.payload, file_id);
+            append_u64(complete.payload, metadata.file_size); append_string(complete.payload, metadata.sha256);
+            sent = detail::send_frame(client, complete, config_.max_payload_bytes, timeout);
+            if (!sent.ok()) return sent;
+            Frame acknowledgment;
+            FrameHeader acknowledgment_header;
+            const auto acknowledgment_error = detail::receive_frame(client, config_.max_payload_bytes, timeout,
+                acknowledgment, acknowledgment_header);
+            if (!acknowledgment_error.ok()) return acknowledgment_error;
+            std::vector<std::byte> expected_ack;
+            append_string(expected_ack, transfer_id); append_string(expected_ack, file_id);
+            append_u64(expected_ack, metadata.file_size); append_string(expected_ack, metadata.sha256);
+            if (acknowledgment.protocol_version != kAuthenticatedProtocolVersion ||
+                acknowledgment.operation != Operation::ExportAck || acknowledgment.request_id != request.request_id ||
+                acknowledgment.payload != expected_ack)
+                return {common::ErrorCode::ProtocolError, "export completion acknowledgement did not match the export"};
+            Frame acknowledgment_reply; acknowledgment_reply.protocol_version = kAuthenticatedProtocolVersion;
+            acknowledgment_reply.request_id = request.request_id; acknowledgment_reply.operation = Operation::ExportAckAck;
+            acknowledgment_reply.payload = std::move(expected_ack);
+            sent = detail::send_frame(client, acknowledgment_reply, config_.max_payload_bytes, timeout);
+            if (!sent.ok()) return sent;
+            consecutive_invalid_requests = 0;
+            continue;
         }
 
         if (static_cast<std::uint8_t>(request.operation) >= static_cast<std::uint8_t>(Operation::BeginTransfer)) {
