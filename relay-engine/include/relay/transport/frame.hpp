@@ -24,9 +24,16 @@ enum class Operation : std::uint8_t {
     TransferError = 0x16,
     AbortTransfer = 0x17,
     AbortTransferAck = 0x18,
+    AuthInit = 0x05,
+    AuthChallenge = 0x06,
+    AuthProof = 0x07,
+    AuthOk = 0x08,
 };
 
 inline constexpr std::uint8_t kProtocolVersion = 0x01;
+inline constexpr std::uint8_t kAuthenticatedProtocolVersion = 0x02;
+inline constexpr std::size_t kAuthenticationSecretSize = 32;
+inline constexpr std::size_t kAuthenticationNonceSize = 32;
 inline constexpr std::size_t kFrameHeaderSize = 14;
 
 struct FrameHeader {

@@ -2,9 +2,12 @@
 
 #include <atomic>
 #include <mutex>
+#include <optional>
+#include <unordered_set>
 
 #include "relay/engine/config.hpp"
 #include "relay/transport/tcp_socket.hpp"
+#include "relay/transport/authentication.hpp"
 #include "relay/transfer/session.hpp"
 #include "relay/storage/local_storage.hpp"
 
@@ -12,7 +15,8 @@ namespace relay::transport {
 
 class TcpServer {
 public:
-    explicit TcpServer(engine::EngineConfig config = {});
+    explicit TcpServer(engine::EngineConfig config = {},
+                       std::optional<AuthenticationSecret> secret = std::nullopt);
     ~TcpServer();
 
     TcpServer(const TcpServer&) = delete;
@@ -27,8 +31,12 @@ public:
 
 private:
     [[nodiscard]] common::EngineError serve_client(TcpSocket& client);
+    [[nodiscard]] common::EngineError authenticate_client(TcpSocket& client);
 
     engine::EngineConfig config_;
+    std::optional<AuthenticationSecret> secret_;
+    std::unordered_set<std::string> used_client_nonces_;
+    std::unordered_set<std::string> used_server_nonces_;
     SocketRuntime runtime_;
     TcpListener listener_;
     storage::LocalStorage storage_;

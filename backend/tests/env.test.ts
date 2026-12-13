@@ -21,4 +21,15 @@ describe('backend environment validation', () => {
       DATABASE_URL: 'postgresql://user:pass@localhost/relay',
     })).toThrow(/NODE_ENV.*PORT/);
   });
+
+  it('requires an engine executable and dedicated storage root when supervision is enabled', () => {
+    expect(() => parseEnvironment({
+      NODE_ENV: 'test', DATABASE_URL: 'postgresql://user:pass@localhost/relay', RELAY_ENGINE_ENABLED: 'true',
+    })).toThrow(/RELAY_ENGINE_EXECUTABLE.*RELAY_ENGINE_STORAGE_ROOT/);
+    expect(parseEnvironment({
+      NODE_ENV: 'test', DATABASE_URL: 'postgresql://user:pass@localhost/relay',
+      RELAY_ENGINE_ENABLED: 'true', RELAY_ENGINE_EXECUTABLE: 'relay-engine.exe',
+      RELAY_ENGINE_STORAGE_ROOT: './engine-data',
+    }).relayEngineEnabled).toBe(true);
+  });
 });

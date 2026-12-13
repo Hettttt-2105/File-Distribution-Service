@@ -37,6 +37,7 @@ struct EngineConfig {
     std::uint16_t port{5056};
     std::uint32_t connection_timeout_ms{3000};
     std::uint32_t io_timeout_ms{5000};
+    bool authenticated_service_mode{false};
 
     [[nodiscard]] common::EngineError validate() const;
 };

@@ -15,12 +15,14 @@ export interface HealthResponseBody {
   readonly checks: {
     readonly server: 'up';
     readonly database: 'up' | 'down';
+    readonly engine: 'up' | 'down' | 'disabled';
   };
 }
 
 export interface HealthDependencies {
   readonly checkDatabaseHealth: typeof checkDatabaseHealth;
   readonly environment: string;
+  readonly engineStatus?: () => 'up' | 'down' | 'disabled';
 }
 
 export const healthQuerySchema = z.object({}).strict();
@@ -35,12 +37,14 @@ export function createHealthRouter(
     validateRequest({ query: healthQuerySchema }),
     asyncHandler(async (_req, res) => {
       const dbHealth = await dependencies.checkDatabaseHealth();
-      const statusCode = dbHealth.ok ? 200 : 503;
+      const engineStatus = dependencies.engineStatus?.() ?? 'disabled';
+      const isHealthy = dbHealth.ok && engineStatus !== 'down';
+      const statusCode = isHealthy ? 200 : 503;
 
       return sendSuccess(
         res,
         {
-          status: dbHealth.ok ? 'ok' as const : 'degraded' as const,
+          status: isHealthy ? 'ok' as const : 'degraded' as const,
           service: 'relay-backend' as const,
           environment: dependencies.environment,
           uptimeSeconds: Number(process.uptime().toFixed(3)),
@@ -48,6 +52,7 @@ export function createHealthRouter(
           checks: {
             server: 'up' as const,
             database: dbHealth.ok ? 'up' as const : 'down' as const,
+            engine: engineStatus,
           },
         } satisfies HealthResponseBody,
         'Health check completed',

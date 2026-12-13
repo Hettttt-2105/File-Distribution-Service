@@ -31,6 +31,16 @@ describe('Relay API foundation', () => {
     });
   });
 
+  it('reports a configured but unauthenticated engine as unavailable', async () => {
+    const app = createApp({ health: {
+      checkDatabaseHealth: async () => ({ ok: true, latencyMs: 1 }),
+      environment: 'test',
+      engineStatus: () => 'down',
+    } });
+    const response = await request(app).get('/health').expect(503);
+    expect(response.body.data.checks).toMatchObject({ database: 'up', engine: 'down' });
+  });
+
   it('returns a consistent 404 response for unknown routes', async () => {
     const response = await request(testApp()).get('/missing').expect(404);
     expect(response.body).toMatchObject({

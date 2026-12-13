@@ -2,15 +2,15 @@
 
 Phase 4.2 provides a local framed TCP transport. Phase 4.3 adds an application-level chunk protocol and bounded transfer state. Phase 4.4 creates staging files, writes validated chunks at positioned offsets, checks per-chunk SHA-256, and verifies the whole-file SHA-256 during finalization. Phase 4.4.1 adds stored-range verification for duplicate retries, abort/expiry cleanup, and a unified invalid-request limit. Phase 4.5 adds durable transfer checkpoints and startup recovery. This remains a local engine foundation rather than a production-ready service.
 
-There is no download, chunk scheduling, PostgreSQL or Node.js integration, authentication, or encryption. The original `Part1`, `Part2_Case1`, `Part2_Case2`, and `Part2_Case2_Enhanced` projects are separate and unchanged.
+There is no download, chunk scheduling, PostgreSQL or transfer-API integration, or encryption. Phase 4.6B adds mutually authenticated service mode and exclusive storage-root ownership, but does not connect transfer operations to Node.js. The original `Part1`, `Part2_Case1`, `Part2_Case2`, and `Part2_Case2_Enhanced` projects are separate and unchanged.
 
 ## Architecture
 
 - `SocketRuntime` owns Winsock startup/cleanup on Windows and is a no-op RAII lifetime on Linux.
 - `TcpSocket` is a move-only RAII TCP stream. Native `SOCKET` and POSIX descriptor types stay in `src/transport/tcp_socket.cpp`.
 - `TcpListener` binds only IPv4 loopback addresses (`127.0.0.0/8`). The default is `127.0.0.1`; public/non-loopback binds are rejected.
-- `TcpServer` handles one client at a time. It uses finite readiness waits, connection and whole-frame I/O deadlines, and no detached threads. A `SHUTDOWN` request acknowledges and stops the server loop.
-- `TcpClient` connects, sends `PING`, checks `PONG` and the request ID, or sends a local `SHUTDOWN` request.
+- `TcpServer` handles one client at a time. It uses finite readiness waits, connection and whole-frame I/O deadlines, and no detached threads. Authenticated service mode requires protocol-v2 mutual authentication before PING, SHUTDOWN, or transfer operations. Legacy `--server` protocol v1 is only a local demonstration.
+- `TcpClient` connects, sends `PING`, checks `PONG` and the request ID, or sends a local `SHUTDOWN` request. When constructed with a process secret, it performs both authentication proofs first.
 - Application message serialization lives in `transfer/protocol.*`; `TransferSessionStore` validates transfer geometry, coordinates storage, persists accepted chunk metadata, and dispatches acknowledgements only after durable state updates.
 - `LocalStorage` owns staging file handles. POSIX uses directory-relative opens with `O_NOFOLLOW`, `pwrite`, `pread`, `fsync`, and `unlinkat`; Windows uses reparse-point checks and positioned operations serialized around handles. On Windows the storage root, staging directory, and transfer directories receive a protected DACL granting access to the engine process account and SYSTEM. Use a dedicated storage directory; this replaces its DACL. The remaining parent-path race is not eliminated for a hostile process running as the same account or an administrator. Staging paths use validated UUIDs under `<storage-root>/staging/<transfer-id>/<file-id>.part`.
 - SHA-256 uses OpenSSL EVP. A chunk is hashed before writing; its receipt is recorded only after the positioned write and file sync succeed. A duplicate retry reads and hashes the stored range before ACK. Digests are normalized case-insensitively. Finalization hashes the complete staged file and compares the optional whole-file digest.
@@ -18,7 +18,27 @@ There is no download, chunk scheduling, PostgreSQL or Node.js integration, authe
 - Checkpoints live under `<storage-root>/checkpoints/<transfer-uuid>_<file-uuid>.ckpt`. They use an explicit Big Endian `RLYC` version 1 format with bounded fields, sorted chunk receipts, and CRC-32 for accidental corruption detection. CRC-32 is not authentication; the private checkpoint directory is part of the trust boundary. No paths or secrets are serialized.
 - `encode_frame`, `decode_frame_header`, and `decode_frame` are independent of sockets and can be unit-tested without networking. The header is checked against the configured payload limit before payload allocation.
 
-The current local protocol has **no authentication**. Loopback binding limits remote exposure but does not protect against other local processes. Authentication and authorization are mandatory before exposing engine operations to backend requests.
+The protocol-v1 manual demonstration has no authentication; loopback binding does not protect against other local processes. Backend supervision uses service mode, which requires protocol-v2 mutual authentication before accepting operations. This process-level proof is not encryption or per-transfer authorization.
+
+## Authenticated service mode and storage ownership (Phase 4.6B)
+
+`--service` reads exactly one 32-byte startup secret from stdin before opening the listener. Node creates a fresh secret per child launch and does not place it in arguments or environment variables. Protocol v2 uses `AUTH_INIT`, `AUTH_CHALLENGE`, `AUTH_PROOF`, and `AUTH_OK`; HMAC-SHA-256 proofs bind the version, both fresh nonces, and a length-prefixed `relay-loopback-tcp` context. Server, client, and completion proofs use separate labels. Node verifies the server proof before sending its client proof. Unauthenticated sockets have a two-second deadline, and bounded nonce replay caches fail closed when full.
+
+Before checkpoint recovery or listener startup, the engine obtains a nonblocking exclusive lock on `<storage-root>/.relay-engine.lock`. Windows uses `LockFileEx` and a protected ACL for the engine account and SYSTEM. POSIX uses `flock(LOCK_EX | LOCK_NB)` and validates owner-only root and lock permissions. The lock file remains after unlock. A second engine using the same root fails before recovery/listening; separate roots remain independent.
+
+Node process supervision is opt-in (`RELAY_ENGINE_ENABLED=true`) and requires `RELAY_ENGINE_EXECUTABLE` and a dedicated `RELAY_ENGINE_STORAGE_ROOT`, separate from backend `STORAGE_ROOT`. It authenticates readiness, detects child exit, restarts with bounded backoff and a fresh secret, and requests authenticated shutdown with a bounded termination fallback. Public upload behavior remains on the existing Node path in this phase.
+
+For local PowerShell development, build the engine first, then start the backend with these variables (relative paths are resolved from `backend/`):
+
+```powershell
+$env:RELAY_ENGINE_ENABLED = 'true'
+$env:RELAY_ENGINE_EXECUTABLE = '..\relay-engine\build\relay-engine.exe'
+$env:RELAY_ENGINE_STORAGE_ROOT = '..\relay-engine-data'
+Set-Location backend
+npm run dev
+```
+
+The backend's `/health` reports `checks.engine` as `up`, `down`, or `disabled`. `up` means the child reached the listener-ready point and completed mutual authentication plus PING.
 
 ## Frame format
 
@@ -27,8 +47,8 @@ The fixed header is 14 bytes. All multibyte fields use Big Endian/network byte o
 | Offset | Field | Size | Value/meaning |
 |---:|---|---:|---|
 | 0 | Magic | 4 bytes | ASCII `RLY1` |
-| 4 | Protocol version | 1 byte | `0x01` |
-| 5 | Opcode | 1 byte | `0x01` PING, `0x02` PONG, `0x03` ERROR, `0x04` SHUTDOWN, application opcodes `0x10`–`0x16` below |
+| 4 | Protocol version | 1 byte | `0x01` legacy demonstration; `0x02` authenticated service |
+| 5 | Opcode | 1 byte | `0x01` PING, `0x02` PONG, `0x03` ERROR, `0x04` SHUTDOWN, v2 authentication `0x05`–`0x08`, application opcodes `0x10`–`0x18` below |
 | 6 | Request ID | 4 bytes | Unsigned Big Endian ID echoed in the response |
 | 10 | Payload length | 4 bytes | Unsigned Big Endian byte count |
 
@@ -96,7 +116,7 @@ CHUNK_DATA(last)-> CHUNK_ACK(accepted), session becomes READY_TO_FINALIZE
 FINALIZE_TRANSFER -> FINALIZE_TRANSFER_ACK(finalized)
 ```
 
-The protocol is exercised over loopback TCP and writes validated chunks into staging files. Chunk SHA-256 is verified before writes, on duplicate reads, and during recovery; the whole-file digest is calculated at finalization and compared when supplied. Bounded parallel chunk workers, authentication, and Node.js integration remain future work. Authentication and authorization must be implemented before backend integration.
+The protocol is exercised over loopback TCP and writes validated chunks into staging files. Chunk SHA-256 is verified before writes, on duplicate reads, and during recovery; the whole-file digest is calculated at finalization and compared when supplied. Bounded parallel chunk workers and Node.js transfer-operation integration remain future work.
 
 ## Build on Windows with MSYS2 UCRT64
 
@@ -123,7 +143,7 @@ ctest --test-dir relay-engine/build-release --output-on-failure
 
 ## Run the local demonstration
 
-Start the server in one terminal. The default bind is `127.0.0.1:5056`.
+For the unauthenticated protocol-v1 manual demonstration only, start the server in one terminal. Never use this mode for backend requests. The default bind is `127.0.0.1:5056`.
 
 ```powershell
 & .\relay-engine\build\relay-engine.exe --server
@@ -165,10 +185,10 @@ CTest registers unit tests for framing, application serialization, Big Endian fi
 ## Current limitations
 
 - Synchronous, one-client-at-a-time server; no worker pool, queue, or overload control.
-- Loopback TCP only; no authentication, TLS, or remote listener.
-- `SHUTDOWN` is intentionally unauthenticated and any local process able to connect can request it. Do not expose the port outside the host.
+- Loopback TCP only; no TLS or remote listener. The legacy protocol-v1 demonstration remains unauthenticated; backend supervision must use protocol-v2 `--service` mode.
+- Mutual HMAC authentication is not encryption and does not protect against same-user process inspection, administrator/root access, or a transparent relay causing denial of service.
 - Timeout is applied to each complete frame read/write, not as an overall multi-frame session deadline.
 - Recovery fails closed for malformed checkpoints, missing active staging files, unexpected staging files, and configured quota overflow. Finalized files remain in the staging tree and are not published or automatically removed.
 - Windows ACL hardening protects storage from other user identities but does not close the path race against same-account processes or administrators; place the dedicated root beneath a private parent directory. The code does not use undocumented NT handle-relative APIs.
-- No bounded parallel worker pool, authentication, or backend integration.
+- No bounded parallel worker pool or transfer-operation integration with Node.js.
 - Linux implementation is kept portable in source but has not been verified by a Linux build in this milestone.

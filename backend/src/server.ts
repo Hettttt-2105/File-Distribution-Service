@@ -6,11 +6,25 @@ import path from 'node:path';
 import { LocalStorageAdapter } from './storage/local-storage.adapter';
 import { PostgresCleanupRepository } from './modules/cleanup/cleanup.repository';
 import { CleanupWorker } from './modules/cleanup/cleanup.worker';
+import { EngineSupervisor } from './engine/engine-supervisor';
 
 const SHUTDOWN_TIMEOUT_MS = 10_000;
 
 async function startServer(): Promise<void> {
-  const app = createApp();
+  const engineSupervisor = new EngineSupervisor({
+    enabled: env.relayEngineEnabled,
+    executable: env.relayEngineExecutable,
+    storageRoot: env.relayEngineStorageRoot,
+  });
+  if (env.relayEngineEnabled) {
+    const engineReady = await engineSupervisor.start();
+    console.info(`[startup] Relay Engine ${engineReady ? 'authenticated and ready' : 'unavailable; retrying with backoff'}`);
+  }
+  const app = createApp({ health: {
+    checkDatabaseHealth,
+    environment: env.nodeEnv,
+    engineStatus: () => engineSupervisor.status === 'up' ? 'up' : engineSupervisor.status === 'disabled' ? 'disabled' : 'down',
+  } });
   const cleanupWorker = new CleanupWorker(
     new PostgresCleanupRepository(),
     new LocalStorageAdapter(path.resolve(process.cwd(), env.storageRoot)),
@@ -63,9 +77,10 @@ async function startServer(): Promise<void> {
         });
       });
 
+      await engineSupervisor.stop();
       await closeDatabasePool();
       clearTimeout(forceExitTimer);
-      console.info('[shutdown] HTTP server and PostgreSQL pool closed cleanly');
+      console.info('[shutdown] HTTP server, engine supervisor, and PostgreSQL pool closed cleanly');
       process.exit(signal === 'FATAL_ERROR' ? 1 : 0);
     } catch {
       clearTimeout(forceExitTimer);

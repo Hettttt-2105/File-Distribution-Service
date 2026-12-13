@@ -58,6 +58,10 @@ void report_error(const std::string& description, const relay::common::EngineErr
     }
 }
 
+relay::common::EngineError receive_test_frame(
+    relay::transport::TcpSocket& socket, std::size_t max_payload_bytes,
+    std::chrono::milliseconds timeout, relay::transport::Frame& frame);
+
 class TempDirectory {
 public:
     TempDirectory() {
@@ -309,7 +313,7 @@ void test_frame_codec() {
     check(!relay::transport::decode_frame(malformed, 1024, decoded).ok(), "invalid magic is rejected");
 
     malformed = encoded;
-    malformed[4] = std::byte{0x02};
+    malformed[4] = std::byte{0x03};
     check(!relay::transport::decode_frame(malformed, 1024, decoded).ok(), "unsupported version is rejected");
 
     malformed = encoded;
@@ -751,6 +755,131 @@ void test_storage_engine() {
         check(std::filesystem::is_empty(outside.path()), "rejected symlink leaves outside directory untouched");
     }
 #endif
+}
+
+void test_storage_root_lock() {
+    TempDirectory temporary;
+    const auto lock_path = temporary.path() / ".relay-engine.lock";
+    {
+        relay::storage::LocalStorage first{temporary.path()};
+        const auto first_error = first.acquire_exclusive_root_lock();
+        check(first_error.ok(), "first engine acquires the storage-root lock");
+        relay::storage::LocalStorage second{temporary.path()};
+        const auto second_error = second.acquire_exclusive_root_lock();
+        check(!second_error.ok(), "second engine cannot acquire an already-owned storage root");
+        TempDirectory independent_root;
+        relay::storage::LocalStorage independent{independent_root.path()};
+        check(independent.acquire_exclusive_root_lock().ok(), "different storage roots can be owned independently");
+    }
+    check(std::filesystem::exists(lock_path), "storage-root lock file remains after releasing ownership");
+    relay::storage::LocalStorage next{temporary.path()};
+    const auto reacquire_error = next.acquire_exclusive_root_lock();
+    check(reacquire_error.ok(), "graceful object destruction releases storage-root ownership");
+#ifdef _WIN32
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    PACL dacl = nullptr;
+    const DWORD acl_status = GetNamedSecurityInfoW(
+        const_cast<LPWSTR>(lock_path.c_str()), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+        nullptr, nullptr, &dacl, nullptr, &descriptor);
+    SECURITY_DESCRIPTOR_CONTROL control{};
+    DWORD revision = 0;
+    const bool lock_acl_protected = acl_status == ERROR_SUCCESS && descriptor != nullptr && dacl != nullptr &&
+        GetSecurityDescriptorControl(descriptor, &control, &revision) &&
+        (control & SE_DACL_PROTECTED) != 0 && dacl->AceCount == 2;
+    check(lock_acl_protected, "Windows storage lock file has a protected private DACL");
+    if (descriptor != nullptr) LocalFree(descriptor);
+#endif
+}
+
+void test_authenticated_service() {
+    TempDirectory temporary;
+    auto config = relay::engine::EngineConfig{};
+    config.port = 0;
+    config.io_timeout_ms = 1000;
+    config.authenticated_service_mode = true;
+    config.storage_root = temporary.path().string();
+    relay::transport::AuthenticationSecret secret{};
+    secret.fill(std::byte{0x5a});
+    relay::transport::TcpServer server{config, secret};
+    const auto start_error = server.start();
+    check(start_error.ok(), "authenticated service starts only with its startup secret");
+    if (!start_error.ok()) return;
+    relay::common::EngineError run_error;
+    std::thread thread([&] { run_error = server.run(); });
+    auto client_config = config;
+    client_config.port = server.bound_port();
+    auto unauthenticated_config = client_config;
+    unauthenticated_config.authenticated_service_mode = false;
+    relay::transport::TcpClient unauthenticated{unauthenticated_config};
+    const auto unauthenticated_error = unauthenticated.ping();
+    check(unauthenticated_error.code == relay::common::ErrorCode::Disconnected,
+          "genuine engine closes a PING request sent before authentication");
+    unauthenticated.disconnect();
+    relay::transport::AuthenticationSecret wrong_secret{};
+    wrong_secret.fill(std::byte{0x5b});
+    relay::transport::TcpClient impostor{client_config, wrong_secret};
+    const auto impostor_error = impostor.ping();
+    check(impostor_error.code == relay::common::ErrorCode::ProtocolError,
+          "client with the wrong startup secret rejects the engine proof");
+    impostor.disconnect();
+
+    relay::transport::SocketRuntime auth_runtime;
+    check(auth_runtime.initialize().ok(), "socket runtime initializes for replay test");
+    relay::transport::AuthenticationNonce repeated_nonce{};
+    repeated_nonce.fill(std::byte{0x31});
+    const auto send_auth_init = [&](relay::transport::TcpSocket& socket) {
+        relay::transport::Frame init;
+        init.protocol_version = relay::transport::kAuthenticatedProtocolVersion;
+        init.request_id = 77;
+        init.operation = relay::transport::Operation::AuthInit;
+        init.payload.assign(repeated_nonce.begin(), repeated_nonce.end());
+        std::vector<std::byte> encoded;
+        auto error = relay::transport::encode_frame(init, config.max_payload_bytes, encoded);
+        if (!error.ok()) return error;
+        return socket.send_all(encoded, std::chrono::seconds{1});
+    };
+    relay::transport::TcpSocket first_auth_socket;
+    check(first_auth_socket.connect("127.0.0.1", server.bound_port(), std::chrono::seconds{1}).ok(),
+          "first replay-test connection is accepted");
+    check(send_auth_init(first_auth_socket).ok(), "first AUTH_INIT with fresh nonce is sent");
+    relay::transport::Frame challenge;
+    const auto challenge_error = receive_test_frame(first_auth_socket, config.max_payload_bytes, std::chrono::seconds{1}, challenge);
+    check(challenge_error.ok() && challenge.operation == relay::transport::Operation::AuthChallenge,
+          "engine issues one challenge for a fresh nonce");
+    relay::transport::Frame invalid_proof;
+    invalid_proof.protocol_version = relay::transport::kAuthenticatedProtocolVersion;
+    invalid_proof.request_id = 77;
+    invalid_proof.operation = relay::transport::Operation::AuthProof;
+    invalid_proof.payload.resize(32, std::byte{0});
+    std::vector<std::byte> invalid_proof_bytes;
+    const auto invalid_proof_encode = relay::transport::encode_frame(invalid_proof, config.max_payload_bytes, invalid_proof_bytes);
+    check(invalid_proof_encode.ok(), "invalid AUTH_PROOF frame encodes for replay test");
+    if (invalid_proof_encode.ok()) (void)first_auth_socket.send_all(invalid_proof_bytes, std::chrono::seconds{1});
+    first_auth_socket.close();
+    relay::transport::TcpSocket replay_socket;
+    check(replay_socket.connect("127.0.0.1", server.bound_port(), std::chrono::seconds{1}).ok(),
+          "replay-test connection reaches the listener");
+    check(send_auth_init(replay_socket).ok(), "replayed AUTH_INIT reaches the engine");
+    relay::transport::Frame replay_response;
+    const auto replay_error = receive_test_frame(replay_socket, config.max_payload_bytes, std::chrono::seconds{1}, replay_response);
+    check(replay_error.code == relay::common::ErrorCode::Disconnected,
+          "engine closes a replayed client nonce before issuing another challenge");
+    replay_socket.close();
+
+    relay::transport::TcpClient authenticated{client_config, secret};
+    const auto ping_error = authenticated.ping();
+    check(ping_error.ok(), "correct secret completes mutual authentication and PING");
+    const auto shutdown_error = authenticated.request_shutdown();
+    check(shutdown_error.ok(), "authenticated SHUTDOWN is accepted");
+    authenticated.disconnect();
+    thread.join();
+    check(run_error.ok(), "authenticated service stops cleanly");
+
+    auto missing_config = config;
+    missing_config.port = 0;
+    missing_config.storage_root = (temporary.path() / "missing-secret").string();
+    relay::transport::TcpServer missing{missing_config};
+    check(!missing.start().ok(), "authenticated service refuses startup without a secret");
 }
 
 void test_checkpoint_recovery() {
@@ -1711,6 +1840,8 @@ int main(const int argc, char* argv[]) {
     test_application_serialization();
     test_transfer_state_and_validation();
     test_storage_engine();
+    test_storage_root_lock();
+    test_authenticated_service();
     test_checkpoint_recovery();
     test_expired_checkpoint_failure();
     test_posix_storage_permissions();

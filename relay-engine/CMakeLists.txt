@@ -2,6 +2,9 @@ cmake_minimum_required(VERSION 3.20)
 
 project(relay_engine VERSION 0.1.0 LANGUAGES CXX)
 
+# MSYS2 GCC needs imported include paths kept as normal includes for #include_next <stdlib.h>.
+set(CMAKE_NO_SYSTEM_FROM_IMPORTED ON)
+
 find_package(OpenSSL 1.1.1 REQUIRED COMPONENTS Crypto)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -18,6 +21,7 @@ add_library(relay_engine_core
     src/transfer/protocol.cpp
     src/transfer/session.cpp
     src/transport/frame.cpp
+    src/transport/authentication.cpp
     src/transport/tcp_client.cpp
     src/transport/tcp_server.cpp
     src/transport/tcp_socket.cpp
@@ -74,5 +78,10 @@ if(BUILD_TESTING)
         COMMAND ${CMAKE_COMMAND}
             -DENGINE_EXE=$<TARGET_FILE:relay-engine>
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/expect_invalid_config.cmake
+    )
+    add_test(NAME relay-engine-service-missing-secret
+        COMMAND ${CMAKE_COMMAND}
+            -DENGINE_EXE=$<TARGET_FILE:relay-engine>
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/expect_service_missing_secret.cmake
     )
 endif()

@@ -28,6 +28,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/file.h>
 #include <unistd.h>
 #endif
 
@@ -52,6 +53,20 @@ bool owner_only_file(const struct stat& status) noexcept {
     return S_ISREG(status.st_mode) && status.st_uid == ::geteuid() &&
            (status.st_mode & 07777) == 0600;
 }
+
+int open_directory_tree_nofollow(const std::filesystem::path& path) {
+    int current = ::open(path.root_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (current < 0) return -1;
+    for (const auto& component : path.relative_path()) {
+        if (component.empty() || component == ".") continue;
+        const int next = ::openat(current, component.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        const int saved_error = errno;
+        ::close(current);
+        if (next < 0) { errno = saved_error; return -1; }
+        current = next;
+    }
+    return current;
+}
 #endif
 
 std::string to_hex(const unsigned char* bytes, std::size_t size) {
@@ -66,6 +81,22 @@ std::string to_hex(const unsigned char* bytes, std::size_t size) {
 
 bool valid_storage_ids(const TransferId& transfer, const FileId& file) {
     return transfer::valid_identifier(transfer) && transfer::valid_identifier(file);
+}
+
+bool storage_path_has_redirect(const std::filesystem::path& path) {
+    auto current = path.root_path();
+    for (const auto& component : path.relative_path()) {
+        current /= component;
+#ifdef _WIN32
+        const DWORD attributes = GetFileAttributesW(current.c_str());
+        if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return true;
+#else
+        std::error_code ec;
+        const auto status = std::filesystem::symlink_status(current, ec);
+        if (!ec && std::filesystem::is_symlink(status)) return true;
+#endif
+    }
+    return false;
 }
 
 std::string checkpoint_name(const TransferId& transfer, const FileId& file, const char* suffix) {
@@ -167,6 +198,54 @@ struct PrivateDirectorySecurity {
         return {};
     }
 };
+
+bool has_exact_private_lock_acl(const HANDLE file) {
+    PSID owner = nullptr;
+    PACL dacl = nullptr;
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    const DWORD security_status = GetSecurityInfo(file, SE_FILE_OBJECT,
+        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, nullptr, &dacl, nullptr, &descriptor);
+    if (security_status != ERROR_SUCCESS || descriptor == nullptr || dacl == nullptr || dacl->AceCount != 2) {
+        if (descriptor != nullptr) LocalFree(descriptor);
+        return false;
+    }
+    HANDLE token = INVALID_HANDLE_VALUE;
+    DWORD required = 0;
+    bool valid = false;
+    std::vector<std::byte> token_data;
+    PSID system_sid = nullptr;
+    SID_IDENTIFIER_AUTHORITY authority = SECURITY_NT_AUTHORITY;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        (void)GetTokenInformation(token, TokenUser, nullptr, 0, &required);
+        try { token_data.resize(required); } catch (const std::bad_alloc&) { required = 0; }
+        if (required > 0 && GetTokenInformation(token, TokenUser, token_data.data(), required, &required) &&
+            AllocateAndInitializeSid(&authority, 1, SECURITY_LOCAL_SYSTEM_RID, 0, 0, 0, 0, 0, 0, 0, &system_sid)) {
+            const auto* token_user = reinterpret_cast<const TOKEN_USER*>(token_data.data());
+            SECURITY_DESCRIPTOR_CONTROL control{};
+            DWORD revision = 0;
+            bool current_user_allowed = false;
+            bool system_allowed = false;
+            for (DWORD index = 0; index < dacl->AceCount; ++index) {
+                void* raw = nullptr;
+                if (!GetAce(dacl, index, &raw) || raw == nullptr) continue;
+                const auto* header = static_cast<const ACE_HEADER*>(raw);
+                if (header->AceType != ACCESS_ALLOWED_ACE_TYPE) continue;
+                const auto* ace = static_cast<const ACCESS_ALLOWED_ACE*>(raw);
+                auto* sid = const_cast<DWORD*>(&ace->SidStart);
+                const bool full_access = (ace->Mask & FILE_ALL_ACCESS) == FILE_ALL_ACCESS;
+                if (full_access && EqualSid(token_user->User.Sid, sid)) current_user_allowed = true;
+                if (full_access && EqualSid(system_sid, sid)) system_allowed = true;
+            }
+            valid = owner != nullptr && EqualSid(owner, token_user->User.Sid) &&
+                GetSecurityDescriptorControl(descriptor, &control, &revision) &&
+                (control & SE_DACL_PROTECTED) != 0 && current_user_allowed && system_allowed;
+        }
+    }
+    if (system_sid != nullptr) FreeSid(system_sid);
+    if (token != INVALID_HANDLE_VALUE) CloseHandle(token);
+    LocalFree(descriptor);
+    return valid;
+}
 #endif
 
 } // namespace
@@ -209,10 +288,19 @@ struct LocalStorage::Impl {
 #ifdef _WIN32
         if (stage_directory != INVALID_HANDLE_VALUE) CloseHandle(stage_directory);
         if (checkpoint_directory != INVALID_HANDLE_VALUE) CloseHandle(checkpoint_directory);
+        if (ownership_lock != INVALID_HANDLE_VALUE) {
+            (void)UnlockFileEx(ownership_lock, 0, 1, 0, &ownership_overlapped);
+            CloseHandle(ownership_lock);
+        }
+        if (ownership_root != INVALID_HANDLE_VALUE) CloseHandle(ownership_root);
 #else
         if (stage_directory >= 0) ::close(stage_directory);
         if (checkpoint_directory >= 0) ::close(checkpoint_directory);
         if (root_fd >= 0) ::close(root_fd);
+        if (ownership_lock >= 0) {
+            (void)::flock(ownership_lock, LOCK_UN);
+            ::close(ownership_lock);
+        }
 #endif
     }
 
@@ -366,10 +454,14 @@ struct LocalStorage::Impl {
 #ifdef _WIN32
     HANDLE stage_directory{INVALID_HANDLE_VALUE};
     HANDLE checkpoint_directory{INVALID_HANDLE_VALUE};
+    HANDLE ownership_lock{INVALID_HANDLE_VALUE};
+    HANDLE ownership_root{INVALID_HANDLE_VALUE};
+    OVERLAPPED ownership_overlapped{};
 #else
     int root_fd{-1};
     int stage_directory{-1};
     int checkpoint_directory{-1};
+    int ownership_lock{-1};
 #endif
     std::mutex mutex;
     std::unordered_map<std::string, FileRecord> files;
@@ -377,6 +469,112 @@ struct LocalStorage::Impl {
 
 LocalStorage::LocalStorage(std::filesystem::path root) : impl_(std::make_unique<Impl>(std::move(root))) {}
 LocalStorage::~LocalStorage() = default;
+
+common::EngineError LocalStorage::acquire_exclusive_root_lock() {
+    auto& impl = *impl_;
+    std::lock_guard guard{impl.mutex};
+    if (impl.stage_ready || !impl.files.empty())
+        return storage_error("storage-root ownership must be acquired before storage access");
+#ifdef _WIN32
+    if (impl.ownership_lock != INVALID_HANDLE_VALUE)
+        return storage_error("storage root lock is already held by this engine");
+#else
+    if (impl.ownership_lock >= 0) return storage_error("storage root lock is already held by this engine");
+#endif
+    std::error_code ec;
+    impl.root = std::filesystem::absolute(impl.root, ec).lexically_normal();
+    if (ec) return storage_error("cannot resolve storage root: " + ec.message());
+    if (storage_path_has_redirect(impl.root)) return storage_error("storage root path contains a symlink or reparse-point component");
+    auto root_status = std::filesystem::symlink_status(impl.root, ec);
+    if (!ec && std::filesystem::is_symlink(root_status)) return storage_error("storage root must not be a symlink or reparse point");
+    if (ec == std::errc::no_such_file_or_directory) {
+        ec.clear();
+        if (!impl.root.parent_path().empty()) std::filesystem::create_directories(impl.root.parent_path(), ec);
+        if (ec) return storage_error("cannot create storage root parent: " + ec.message());
+#ifdef _WIN32
+        PrivateDirectorySecurity security;
+        auto security_error = security.initialize();
+        if (!security_error.ok()) return security_error;
+        if (!CreateDirectoryW(impl.root.c_str(), &security.attributes) && GetLastError() != ERROR_ALREADY_EXISTS)
+            return storage_error(native_error("CreateDirectoryW(storage root)", GetLastError()));
+#else
+        if (::mkdir(impl.root.c_str(), 0700) != 0 && errno != EEXIST)
+            return storage_error(native_error("mkdir(storage root)", static_cast<unsigned long>(errno)));
+#endif
+    } else if (ec) return storage_error("cannot inspect storage root: " + ec.message());
+    if (storage_path_has_redirect(impl.root)) return storage_error("storage root path contains a symlink or reparse-point component");
+    impl.root = std::filesystem::canonical(impl.root, ec);
+    if (ec) return storage_error("cannot canonicalize storage root: " + ec.message());
+#ifdef _WIN32
+    if (impl.root == impl.root.root_path()) return storage_error("storage root must be a dedicated directory");
+    PrivateDirectorySecurity security;
+    auto security_error = security.initialize();
+    if (!security_error.ok()) return security_error;
+    HANDLE root = CreateFileW(impl.root.c_str(), FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | READ_CONTROL | WRITE_DAC,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (root == INVALID_HANDLE_VALUE) return storage_error(native_error("open storage root for ownership", GetLastError()));
+    FILE_ATTRIBUTE_TAG_INFO root_tag{};
+    const bool safe_root = GetFileInformationByHandleEx(root, FileAttributeTagInfo, &root_tag, sizeof(root_tag)) &&
+        (root_tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+        (root_tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+    security_error = safe_root ? security.apply(root, "storage root") : storage_error("storage root is not a safe directory");
+    if (!security_error.ok()) { CloseHandle(root); return security_error; }
+    impl.ownership_root = root;
+    const auto lock_path = impl.root / L".relay-engine.lock";
+    impl.ownership_lock = CreateFileW(lock_path.c_str(), GENERIC_READ | GENERIC_WRITE | READ_CONTROL | WRITE_DAC,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, &security.attributes, OPEN_ALWAYS,
+        FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (impl.ownership_lock == INVALID_HANDLE_VALUE) {
+        const auto code = GetLastError();
+        CloseHandle(impl.ownership_root); impl.ownership_root = INVALID_HANDLE_VALUE;
+        return storage_error(native_error("open storage-root lock file", code));
+    }
+    FILE_ATTRIBUTE_TAG_INFO lock_tag{};
+    BY_HANDLE_FILE_INFORMATION lock_info{};
+    if (!GetFileInformationByHandleEx(impl.ownership_lock, FileAttributeTagInfo, &lock_tag, sizeof(lock_tag)) ||
+        (lock_tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+        (lock_tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+        GetFileType(impl.ownership_lock) != FILE_TYPE_DISK ||
+        !GetFileInformationByHandle(impl.ownership_lock, &lock_info) || lock_info.nNumberOfLinks != 1) {
+        CloseHandle(impl.ownership_lock); impl.ownership_lock = INVALID_HANDLE_VALUE;
+        CloseHandle(impl.ownership_root); impl.ownership_root = INVALID_HANDLE_VALUE;
+        return storage_error("storage-root lock must be a regular non-reparse file");
+    }
+    if (!has_exact_private_lock_acl(impl.ownership_lock)) {
+        CloseHandle(impl.ownership_lock); impl.ownership_lock = INVALID_HANDLE_VALUE;
+        CloseHandle(impl.ownership_root); impl.ownership_root = INVALID_HANDLE_VALUE;
+        return storage_error("storage-root lock has an unexpected owner or ACL");
+    }
+    security_error = security.apply(impl.ownership_lock, "storage-root lock file");
+    if (!security_error.ok()) { CloseHandle(impl.ownership_lock); impl.ownership_lock = INVALID_HANDLE_VALUE;
+        CloseHandle(impl.ownership_root); impl.ownership_root = INVALID_HANDLE_VALUE; return security_error; }
+    if (!LockFileEx(impl.ownership_lock, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0,
+                    1, 0, &impl.ownership_overlapped)) {
+        const auto code = GetLastError(); CloseHandle(impl.ownership_lock); impl.ownership_lock = INVALID_HANDLE_VALUE;
+        CloseHandle(impl.ownership_root); impl.ownership_root = INVALID_HANDLE_VALUE;
+        return storage_error(native_error("LockFileEx(storage root)", code));
+    }
+#else
+    impl.root_fd = open_directory_tree_nofollow(impl.root);
+    if (impl.root_fd < 0) return storage_error(native_error("open storage root", static_cast<unsigned long>(errno)));
+    struct stat root_stat{};
+    if (::fstat(impl.root_fd, &root_stat) != 0 || !owner_only_directory(root_stat))
+        return storage_error("storage root has unsafe owner, type, or permissions");
+    impl.ownership_lock = ::openat(impl.root_fd, ".relay-engine.lock", O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (impl.ownership_lock < 0) return storage_error(native_error("openat(storage-root lock)", static_cast<unsigned long>(errno)));
+    struct stat lock_stat{};
+    if (::fstat(impl.ownership_lock, &lock_stat) != 0 || !owner_only_file(lock_stat) || lock_stat.st_nlink != 1) {
+        ::close(impl.ownership_lock); impl.ownership_lock = -1;
+        return storage_error("storage-root lock must be an owner-only regular file with one link");
+    }
+    if (::flock(impl.ownership_lock, LOCK_EX | LOCK_NB) != 0) {
+        const auto code = errno; ::close(impl.ownership_lock); impl.ownership_lock = -1;
+        return storage_error(native_error("flock(storage root)", static_cast<unsigned long>(code)));
+    }
+#endif
+    return {};
+}
 
 std::filesystem::path LocalStorage::staging_path(const TransferId& transfer_id, const FileId& file_id) const {
     if (!valid_storage_ids(transfer_id, file_id)) return {};

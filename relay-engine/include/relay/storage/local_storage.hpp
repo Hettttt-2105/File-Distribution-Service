@@ -15,6 +15,8 @@ public:
     LocalStorage(const LocalStorage&) = delete;
     LocalStorage& operator=(const LocalStorage&) = delete;
 
+    [[nodiscard]] common::EngineError acquire_exclusive_root_lock();
+
     [[nodiscard]] common::EngineError create_staging_file(
         const TransferId& transfer_id, const FileId& file_id, std::uint64_t expected_size) override;
     [[nodiscard]] common::EngineError open_staging_file(

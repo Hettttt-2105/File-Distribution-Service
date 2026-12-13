@@ -12,6 +12,8 @@ constexpr std::array<std::byte, 4> kMagic{
 };
 
 bool is_valid_operation(const std::uint8_t value) {
+    if (value >= static_cast<std::uint8_t>(Operation::AuthInit) &&
+        value <= static_cast<std::uint8_t>(Operation::AuthOk)) return true;
     return (value >= static_cast<std::uint8_t>(Operation::Ping) &&
             value <= static_cast<std::uint8_t>(Operation::Shutdown)) ||
            (value >= static_cast<std::uint8_t>(Operation::BeginTransfer) &&
@@ -63,11 +65,16 @@ common::EngineError encode_frame(
     const Frame& frame,
     const std::size_t max_payload_bytes,
     std::vector<std::byte>& encoded) {
-    if (frame.protocol_version != kProtocolVersion) {
+    if (frame.protocol_version != kProtocolVersion && frame.protocol_version != kAuthenticatedProtocolVersion) {
         return protocol_error("unsupported protocol version");
     }
     if (!is_valid_operation(static_cast<std::uint8_t>(frame.operation))) {
         return protocol_error("invalid opcode");
+    }
+    if (frame.protocol_version == kProtocolVersion &&
+        static_cast<std::uint8_t>(frame.operation) >= static_cast<std::uint8_t>(Operation::AuthInit) &&
+        static_cast<std::uint8_t>(frame.operation) <= static_cast<std::uint8_t>(Operation::AuthOk)) {
+        return protocol_error("authentication opcode requires protocol version 2");
     }
 
     const std::size_t error_prefix_size = frame.operation == Operation::Error ? 2U : 0U;
@@ -113,7 +120,7 @@ common::EngineError decode_frame_header(
     }
 
     const auto version = static_cast<std::uint8_t>(header_bytes[4]);
-    if (version != kProtocolVersion) {
+    if (version != kProtocolVersion && version != kAuthenticatedProtocolVersion) {
         return protocol_error("unsupported protocol version");
     }
 
@@ -121,7 +128,10 @@ common::EngineError decode_frame_header(
     if (!is_valid_operation(opcode)) {
         return protocol_error("invalid opcode");
     }
-
+    if (version == kProtocolVersion && opcode >= static_cast<std::uint8_t>(Operation::AuthInit) &&
+        opcode <= static_cast<std::uint8_t>(Operation::AuthOk)) {
+        return protocol_error("authentication opcode requires protocol version 2");
+    }
     const std::uint32_t payload_size = read_u32_be(header_bytes.data() + 10);
     if (static_cast<std::uint64_t>(payload_size) > static_cast<std::uint64_t>(max_payload_bytes)) {
         return {common::ErrorCode::ResourceExhausted, "frame payload exceeds configured maximum"};

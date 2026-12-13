@@ -3,13 +3,17 @@
 #include "relay/engine/config.hpp"
 #include "relay/transport/frame.hpp"
 #include "relay/transport/tcp_socket.hpp"
+#include "relay/transport/authentication.hpp"
+
+#include <optional>
 
 namespace relay::transport {
 
 class TcpClient {
 public:
-    explicit TcpClient(engine::EngineConfig config = {});
-    ~TcpClient() = default;
+    explicit TcpClient(engine::EngineConfig config = {},
+                       std::optional<AuthenticationSecret> secret = std::nullopt);
+    ~TcpClient();
 
     TcpClient(const TcpClient&) = delete;
     TcpClient& operator=(const TcpClient&) = delete;
@@ -27,6 +31,7 @@ private:
         std::uint32_t expected_request_id);
 
     engine::EngineConfig config_;
+    std::optional<AuthenticationSecret> secret_;
     SocketRuntime runtime_;
     TcpSocket socket_;
 };

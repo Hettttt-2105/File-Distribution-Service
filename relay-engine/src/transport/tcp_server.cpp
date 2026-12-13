@@ -4,20 +4,25 @@
 #include "relay/transfer/protocol.hpp"
 
 #include <chrono>
+#include <algorithm>
 #include <iostream>
+#include <set>
 #include <string>
+#include <thread>
 #include <utility>
+#include <openssl/crypto.h>
 
 namespace relay::transport {
 namespace {
 }
 
-TcpServer::TcpServer(engine::EngineConfig config)
-    : config_(std::move(config)), storage_(config_.storage_root), transfers_(config_, &storage_) {}
+TcpServer::TcpServer(engine::EngineConfig config, std::optional<AuthenticationSecret> secret)
+    : config_(std::move(config)), secret_(std::move(secret)), storage_(config_.storage_root), transfers_(config_, &storage_) {}
 
 TcpServer::~TcpServer() {
     stop();
     listener_.close();
+    if (secret_) OPENSSL_cleanse(secret_->data(), secret_->size());
 }
 
 common::EngineError TcpServer::start() {
@@ -29,6 +34,11 @@ common::EngineError TcpServer::start() {
     if (!validation.ok()) {
         return validation;
     }
+    if (config_.authenticated_service_mode && !secret_) {
+        return {common::ErrorCode::InvalidConfiguration, "authenticated service mode requires a startup secret"};
+    }
+    const auto lock_error = storage_.acquire_exclusive_root_lock();
+    if (!lock_error.ok()) return lock_error;
     const auto recovery_error = transfers_.recover();
     if (!recovery_error.ok()) {
         return recovery_error;
@@ -83,7 +93,12 @@ common::EngineError TcpServer::run() {
             std::lock_guard lock{active_client_mutex_};
             active_client_ = &client;
         }
-        const auto client_error = serve_client(client);
+        auto client_error = common::EngineError{};
+        if (config_.authenticated_service_mode) {
+            client_error = authenticate_client(client);
+            if (!client_error.ok() && !stop_requested_.load()) std::this_thread::sleep_for(std::chrono::milliseconds{100});
+        }
+        if (client_error.ok()) client_error = serve_client(client);
         {
             std::lock_guard lock{active_client_mutex_};
             active_client_ = nullptr;
@@ -97,6 +112,70 @@ common::EngineError TcpServer::run() {
 
     running_.store(false);
     return result;
+}
+
+common::EngineError TcpServer::authenticate_client(TcpSocket& client) {
+    constexpr auto auth_timeout = std::chrono::seconds{2};
+    const auto deadline = std::chrono::steady_clock::now() + auth_timeout;
+    Frame init;
+    FrameHeader header;
+    auto error = detail::receive_frame(client, config_.max_payload_bytes, auth_timeout, init, header);
+    if (!error.ok()) return error;
+    if (init.protocol_version != kAuthenticatedProtocolVersion || init.operation != Operation::AuthInit ||
+        init.payload.size() != kAuthenticationNonceSize) {
+        return {common::ErrorCode::ProtocolError, "authentication handshake required"};
+    }
+    AuthenticationNonce client_nonce{};
+    std::copy(init.payload.begin(), init.payload.end(), client_nonce.begin());
+    const auto client_key = authentication_nonce_fingerprint(client_nonce);
+    if (client_key.empty()) return {common::ErrorCode::TransportError, "nonce fingerprint calculation failed"};
+    if (used_client_nonces_.contains(client_key) || used_client_nonces_.size() >= 65536) {
+        return {common::ErrorCode::ProtocolError, "authentication nonce was replayed or replay cache is full"};
+    }
+    used_client_nonces_.insert(client_key);
+
+    AuthenticationNonce server_nonce{};
+    error = generate_authentication_nonce(server_nonce);
+    if (!error.ok()) return error;
+    const auto server_key = authentication_nonce_fingerprint(server_nonce);
+    if (server_key.empty()) return {common::ErrorCode::TransportError, "nonce fingerprint calculation failed"};
+    if (used_server_nonces_.contains(server_key) || used_server_nonces_.size() >= 65536) {
+        return {common::ErrorCode::ProtocolError, "authentication nonce replay cache is full"};
+    }
+    used_server_nonces_.insert(server_key);
+    AuthenticationProof server_proof{};
+    error = authentication_proof(*secret_, "relay/engine-auth/server/v2", client_nonce, server_nonce, server_proof);
+    if (!error.ok()) return error;
+    Frame challenge;
+    challenge.protocol_version = kAuthenticatedProtocolVersion;
+    challenge.request_id = init.request_id;
+    challenge.operation = Operation::AuthChallenge;
+    challenge.payload.insert(challenge.payload.end(), server_nonce.begin(), server_nonce.end());
+    challenge.payload.insert(challenge.payload.end(), server_proof.begin(), server_proof.end());
+    error = detail::send_frame(client, challenge, config_.max_payload_bytes, auth_timeout);
+    if (!error.ok()) return error;
+
+    Frame proof_frame;
+    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+    if (remaining.count() <= 0) return {common::ErrorCode::Timeout, "authentication deadline expired"};
+    error = detail::receive_frame(client, config_.max_payload_bytes, remaining, proof_frame, header);
+    if (!error.ok()) return error;
+    if (std::chrono::steady_clock::now() > deadline ||
+        proof_frame.protocol_version != kAuthenticatedProtocolVersion ||
+        proof_frame.operation != Operation::AuthProof || proof_frame.request_id != init.request_id ||
+        !authentication_proof_matches(*secret_, "relay/node-auth/client/v2", client_nonce, server_nonce,
+                                      proof_frame.payload)) {
+        return {common::ErrorCode::ProtocolError, "authentication proof rejected"};
+    }
+    AuthenticationProof confirmation{};
+    error = authentication_proof(*secret_, "relay/engine-auth/complete/v2", client_nonce, server_nonce, confirmation);
+    if (!error.ok()) return error;
+    Frame ok;
+    ok.protocol_version = kAuthenticatedProtocolVersion;
+    ok.request_id = init.request_id;
+    ok.operation = Operation::AuthOk;
+    ok.payload.assign(confirmation.begin(), confirmation.end());
+    return detail::send_frame(client, ok, config_.max_payload_bytes, auth_timeout);
 }
 
 common::EngineError TcpServer::serve_client(TcpSocket& client) {
@@ -122,23 +201,29 @@ common::EngineError TcpServer::serve_client(TcpSocket& client) {
             }
 
             const std::uint32_t request_id = header.request_id;
-            const auto error_frame = make_error_frame(request_id, receive_error.code, receive_error.message);
+            auto error_frame = make_error_frame(request_id, receive_error.code, receive_error.message);
+            if (config_.authenticated_service_mode) error_frame.protocol_version = kAuthenticatedProtocolVersion;
             (void)detail::send_frame(client, error_frame, config_.max_payload_bytes, timeout);
             return receive_error;
+        }
+        if (config_.authenticated_service_mode && request.protocol_version != kAuthenticatedProtocolVersion) {
+            return {common::ErrorCode::ProtocolError, "protocol-v2 authenticated frame required"};
         }
 
         if (request.operation == Operation::Ping) {
             if (!request.payload.empty()) {
-                const auto error_frame = make_error_frame(
+                auto error_frame = make_error_frame(
                     request.request_id,
                     common::ErrorCode::InvalidArgument,
                     "PING payload must be empty");
+                error_frame.protocol_version = request.protocol_version;
                 const auto rejection_error = send_rejection(error_frame);
                 if (!rejection_error.ok()) return rejection_error;
                 continue;
             }
 
             Frame pong;
+            pong.protocol_version = request.protocol_version;
             pong.request_id = request.request_id;
             pong.operation = Operation::Pong;
             const auto send_error = detail::send_frame(client, pong, config_.max_payload_bytes, timeout);
@@ -151,6 +236,7 @@ common::EngineError TcpServer::serve_client(TcpSocket& client) {
 
         if (request.operation == Operation::Shutdown) {
             Frame shutdown_ack;
+            shutdown_ack.protocol_version = request.protocol_version;
             shutdown_ack.request_id = request.request_id;
             shutdown_ack.operation = Operation::Shutdown;
             const auto send_error = detail::send_frame(client, shutdown_ack, config_.max_payload_bytes, timeout);
@@ -180,6 +266,7 @@ common::EngineError TcpServer::serve_client(TcpSocket& client) {
             else ++consecutive_invalid_requests;
 
             Frame response;
+            response.protocol_version = request.protocol_version;
             response.request_id = request.request_id;
             response.operation = transfer::opcode_for(application_response);
             auto encode_error = transfer::encode_application_message(application_response, config_, response.payload);
@@ -199,7 +286,9 @@ common::EngineError TcpServer::serve_client(TcpSocket& client) {
             request.request_id,
             common::ErrorCode::ProtocolError,
             "unsupported opcode for a client request");
-        const auto rejection_error = send_rejection(error_frame);
+        auto versioned_error = error_frame;
+        versioned_error.protocol_version = request.protocol_version;
+        const auto rejection_error = send_rejection(versioned_error);
         if (!rejection_error.ok()) return rejection_error;
     }
     return {};

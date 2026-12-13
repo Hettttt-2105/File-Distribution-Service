@@ -2,9 +2,18 @@
 #include "relay/engine/engine.hpp"
 #include "relay/transport/tcp_client.hpp"
 #include "relay/transport/tcp_server.hpp"
+#include "relay/transport/authentication.hpp"
 
 #include <charconv>
 #include <iostream>
+#include <array>
+#include <optional>
+#include <openssl/crypto.h>
+#ifdef _WIN32
+#include <cstdio>
+#include <fcntl.h>
+#include <io.h>
+#endif
 #include <string_view>
 
 namespace {
@@ -26,7 +35,7 @@ bool parse_size(const std::string_view text, std::size_t& value) {
 
 void print_usage(const char* executable) {
     std::cerr << "Usage: " << executable
-              << " [--version | --server | --client [--shutdown]]"
+              << " [--version | --server | --service | --client [--shutdown]]"
                  " [--host 127.0.0.1] [--port N] [--worker-threads N]"
                  " [--max-frame-bytes N] [--max-payload-bytes N]"
                  " [--connection-timeout-ms N] [--io-timeout-ms N]"
@@ -38,7 +47,7 @@ void print_usage(const char* executable) {
 
 int main(const int argc, char* argv[]) {
     relay::engine::EngineConfig config;
-    enum class Mode { Status, Server, Client };
+    enum class Mode { Status, Server, Service, Client };
     Mode mode = Mode::Status;
     bool request_shutdown = false;
 
@@ -54,12 +63,12 @@ int main(const int argc, char* argv[]) {
             print_usage(argv[0]);
             return 0;
         }
-        if (argument == "--server" || argument == "--client") {
+        if (argument == "--server" || argument == "--service" || argument == "--client") {
             if (mode != Mode::Status) {
                 print_usage(argv[0]);
                 return 2;
             }
-            mode = argument == "--server" ? Mode::Server : Mode::Client;
+            mode = argument == "--server" ? Mode::Server : argument == "--service" ? Mode::Service : Mode::Client;
             continue;
         }
         if (argument == "--shutdown") {
@@ -137,6 +146,30 @@ int main(const int argc, char* argv[]) {
         return 2;
     }
 
+    std::optional<relay::transport::AuthenticationSecret> service_secret;
+    if (mode == Mode::Service) {
+        config.authenticated_service_mode = true;
+#ifdef _WIN32
+        if (_setmode(_fileno(stdin), _O_BINARY) == -1) {
+            std::cerr << "Service startup failed: cannot set startup-secret pipe to binary mode\n";
+            return 2;
+        }
+#endif
+        relay::transport::AuthenticationSecret secret{};
+        std::cin.read(reinterpret_cast<char*>(secret.data()), static_cast<std::streamsize>(secret.size()));
+        if (std::cin.gcount() != static_cast<std::streamsize>(secret.size())) {
+            std::cerr << "Service startup failed: missing startup secret on stdin\n";
+            return 2;
+        }
+        if (std::cin.peek() != std::char_traits<char>::eof()) {
+            OPENSSL_cleanse(secret.data(), secret.size());
+            std::cerr << "Service startup failed: stdin must contain exactly one startup secret\n";
+            return 2;
+        }
+        service_secret = secret;
+        OPENSSL_cleanse(secret.data(), secret.size());
+    }
+
     relay::engine::Engine engine{config};
     const auto error = engine.start();
     if (!error.ok()) {
@@ -145,8 +178,9 @@ int main(const int argc, char* argv[]) {
         return 2;
     }
 
-    if (mode == Mode::Server) {
-        relay::transport::TcpServer server{config};
+    if (mode == Mode::Server || mode == Mode::Service) {
+        relay::transport::TcpServer server{config, service_secret};
+        if (service_secret) OPENSSL_cleanse(service_secret->data(), service_secret->size());
         const auto start_error = server.start();
         if (!start_error.ok()) {
             engine.stop();
@@ -154,8 +188,12 @@ int main(const int argc, char* argv[]) {
                       << "): " << start_error.message << '\n';
             return 1;
         }
-        std::cout << "Relay Engine " << relay::common::kEngineVersion
-                  << " listening on " << config.host << ':' << server.bound_port() << std::endl;
+        if (mode == Mode::Service) {
+            std::cout << "RELAY_ENGINE_READY " << server.bound_port() << std::endl;
+        } else {
+            std::cout << "Relay Engine " << relay::common::kEngineVersion
+                      << " listening on " << config.host << ':' << server.bound_port() << std::endl;
+        }
         const auto run_error = server.run();
         engine.stop();
         if (!run_error.ok()) {
