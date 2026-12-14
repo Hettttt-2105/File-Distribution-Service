@@ -3,13 +3,17 @@ import path from 'node:path';
 import dotenv from 'dotenv';
 import { z } from 'zod';
 
+export const MAX_ENGINE_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024;
+
 export type NodeEnvironment = 'development' | 'production' | 'test';
 
 const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
   PORT: z.coerce.number().int().min(1).max(65535).default(5055),
   STORAGE_ROOT: z.string().trim().min(1).default('./storage'),
-  MAX_UPLOAD_BYTES: z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER).default(104_857_600),
+  // Reserve one exactly representable sentinel byte for Busboy's inclusive fileSize limit.
+  MAX_UPLOAD_BYTES: z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER - 1).default(104_857_600),
+  MAX_ENGINE_UPLOAD_BYTES: z.coerce.number().int().positive().max(MAX_ENGINE_UPLOAD_BYTES).default(MAX_ENGINE_UPLOAD_BYTES),
   UPLOAD_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(3_600_000).default(900_000),
   INCOMPLETE_UPLOAD_TIMEOUT_MS: z.coerce.number().int().min(60_000).max(2_592_000_000).default(86_400_000),
   CLEANUP_INTERVAL_MS: z.coerce.number().int().min(1_000).max(86_400_000).default(300_000),
@@ -51,6 +55,7 @@ export interface EnvConfig {
   readonly databaseUrl: string;
   readonly storageRoot: string;
   readonly maxUploadBytes: number;
+  readonly maxEngineUploadBytes: number;
   readonly uploadTimeoutMs: number;
   readonly incompleteUploadTimeoutMs: number;
   readonly cleanupIntervalMs: number;
@@ -89,6 +94,7 @@ export function parseEnvironment(raw: NodeJS.ProcessEnv): EnvConfig {
     databaseUrl: parsed.data.DATABASE_URL,
     storageRoot: parsed.data.STORAGE_ROOT,
     maxUploadBytes: parsed.data.MAX_UPLOAD_BYTES,
+    maxEngineUploadBytes: parsed.data.MAX_ENGINE_UPLOAD_BYTES,
     uploadTimeoutMs: parsed.data.UPLOAD_TIMEOUT_MS,
     incompleteUploadTimeoutMs: parsed.data.INCOMPLETE_UPLOAD_TIMEOUT_MS,
     cleanupIntervalMs: parsed.data.CLEANUP_INTERVAL_MS,

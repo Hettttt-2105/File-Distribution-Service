@@ -3,11 +3,14 @@ import { uploadFile } from '../services/transferService';
 import { cancelResumableUpload, createUploadRecord, fetchResumableStatus, finalizeResumableUpload,
   initiateResumableUpload, putResumableChunk } from '../services/resumableTransferService';
 import { listResumableUploads, removeResumableUpload, saveResumableUpload } from '../services/resumeStore';
-import { sha256File } from '../services/sha256';
+import { sha256FileWithChunks } from '../services/sha256';
 import { createShareLink, listShareLinks, revokeShareLink } from '../services/shareService';
 import type { ResumableUploadRecord, ShareLinkRecord, TransferUploadResult } from '../types/transfer';
 
-export const MAX_UPLOAD_SIZE_BYTES = 100 * 1024 * 1024;
+const DEFAULT_MAX_ENGINE_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024;
+const configuredUploadLimit = Number(import.meta.env.VITE_MAX_ENGINE_UPLOAD_BYTES ?? DEFAULT_MAX_ENGINE_UPLOAD_BYTES);
+export const MAX_UPLOAD_SIZE_BYTES = Number.isSafeInteger(configuredUploadLimit) && configuredUploadLimit > 0 &&
+  configuredUploadLimit <= DEFAULT_MAX_ENGINE_UPLOAD_BYTES ? configuredUploadLimit : DEFAULT_MAX_ENGINE_UPLOAD_BYTES;
 
 type UploadState = 'idle' | 'hashing' | 'uploading' | 'paused' | 'reconnecting' | 'resuming' | 'verifying' | 'publishing' | 'success' | 'error' | 'canceled';
 
@@ -15,6 +18,11 @@ function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatUploadLimit(bytes: number): string {
+  const gibibyte = 1024 * 1024 * 1024;
+  return bytes % gibibyte === 0 ? `${bytes / gibibyte} GiB` : formatBytes(bytes);
 }
 
 function formatDate(value: string): string {
@@ -52,7 +60,7 @@ export function UploadPanel() {
     setCreatedUrl('');
     setShareMessage('');
     setError(nextFile && nextFile.size > MAX_UPLOAD_SIZE_BYTES
-      ? 'This file exceeds Relay’s 100 MB upload limit.'
+      ? `This file exceeds Relay’s ${formatUploadLimit(MAX_UPLOAD_SIZE_BYTES)} browser upload limit.`
       : '');
     setState(nextFile && nextFile.size > MAX_UPLOAD_SIZE_BYTES ? 'error' : 'idle');
     setProgress(0);
@@ -80,7 +88,7 @@ export function UploadPanel() {
     let record: ResumableUploadRecord | null = null;
     try {
       setState('hashing');
-      const digest = await sha256File(file, undefined, abortController.signal);
+      const { sha256: digest, chunkDigests } = await sha256FileWithChunks(file, 512 * 1024, undefined, abortController.signal);
       if (resumeCandidate && resumeCandidate.sha256 !== digest) throw new Error('This file does not match the saved upload. Select the original file to resume.');
       record = resumeCandidate ?? createUploadRecord(file, digest);
       if (!resumeCandidate) {
@@ -105,7 +113,10 @@ export function UploadPanel() {
         let advanced = false;
         for (let attempt = 0; attempt < 3 && !advanced; attempt++) {
           try {
-            const ack = await putResumableChunk(record, index, chunk, (loaded) => setTransmittedBytes(Math.min(file.size, offset + loaded)), abortController.signal);
+            const chunkDigest = chunkDigests[index];
+            if (!chunkDigest) throw new Error('The local chunk digest is unavailable.');
+            const ack = await putResumableChunk(record, index, chunk, chunkDigest,
+              (loaded) => setTransmittedBytes(Math.min(file.size, offset + loaded)), abortController.signal);
             accepted = ack.acceptedChunks;
             advanced = true;
           } catch (reason) {
@@ -234,7 +245,7 @@ export function UploadPanel() {
       <div className="upload-icon" aria-hidden="true">↥</div>
       <h2 className="upload-title">Send a file with Relay</h2>
       <p className="upload-description">
-        Choose one file up to 100 MB. Relay verifies the file, durably acknowledges resumable chunks, and publishes only after integrity checks.
+        Choose one file up to {formatUploadLimit(MAX_UPLOAD_SIZE_BYTES)}. Relay verifies the file, durably acknowledges resumable chunks, and publishes only after integrity checks.
       </p>
 
       <input

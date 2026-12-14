@@ -114,7 +114,7 @@ No checkpoint is encrypted or keyed. The storage root must remain dedicated and 
 
 ### Resource limits
 
-Defaults in `EngineConfig`: maximum file size 10 GiB, aggregate declared staging size 10 GiB, chunk size 512 KiB, 20,480 chunks per transfer, 8 active in-memory sessions, 4,096 retained staging files, 24-hour inactivity timeout, and 1 MiB application/frame payload. The total possible chunk receipt count across active sessions is capped at 262,144. Aggregate byte accounting represents declared file sizes, not guaranteed physical disk reservation. Reaching any active, staged-file, or byte cap rejects new transfers. `--session-inactivity-timeout-ms` and `--max-staged-files` configure lifecycle limits.
+Defaults in `EngineConfig`: maximum file size 2 GiB, aggregate declared staging size 10 GiB, chunk size 512 KiB, 20,480 protocol chunks per transfer, 8 active in-memory sessions, 4,096 retained staging files, 24-hour inactivity timeout, and 1 MiB application/frame payload. The total possible chunk receipt count across active sessions is capped at 262,144. Aggregate byte accounting represents declared file sizes, not guaranteed physical disk reservation. Reaching any active, staged-file, or byte cap rejects new transfers. `--session-inactivity-timeout-ms` and `--max-staged-files` configure lifecycle limits.
 
 ### Example message flow
 
@@ -174,7 +174,7 @@ Stop the server cleanly through the local SHUTDOWN demonstration opcode:
 Host, port, and timeouts are configurable. Host must remain in IPv4 loopback (`127.0.0.0/8`). Port `0` requests an available port when starting a server; the selected port is printed for manual client configuration.
 
 ```powershell
-& .\relay-engine\build\relay-engine.exe --server --host 127.0.0.1 --port 5056 --io-timeout-ms 5000
+& .\relay-engine\build\relay-engine.exe --server --host 127.0.0.1 --port 5056 --io-timeout-ms 30000
 & .\relay-engine\build\relay-engine.exe --client --host 127.0.0.1 --port 5056 --connection-timeout-ms 3000
 ```
 
@@ -209,3 +209,11 @@ CTest registers unit tests for framing, application serialization, Big Endian fi
 The backend exposes capability-protected initiate, status, chunk, finalize, and cancel operations under `/api/transfers/upload/engine`. `ENGINE_MAX_CONCURRENT_UPLOADS` defaults to two and is limited to three. Admission is immediate with a retryable overload response; there is no waiting queue. Each admitted upload holds one dedicated authenticated engine connection slot, while the control connection remains available for status. Each chunk is at most 512 KiB and requires a valid `Content-Length`. Same-transfer overlapping chunk operations are rejected.
 
 The browser hashes files incrementally, persists minimal resume metadata in IndexedDB, and uploads chunks sequentially. After refresh, timeout, or an ambiguous ACK, it queries engine status; the browser's saved offset is not authoritative. A selected file is checked against saved size and whole-file SHA-256 before resume. The capability is sent in the Authorization header, never a URL. Cancellation aborts the active browser request and requests engine abort; the browser reports cancellation only after cleanup is confirmed. Finalized and published transfers cannot be canceled through this endpoint. See `docs/PHASE_4_6G_IMPLEMENTATION.md` for the implementation inventory, limits, test results, benchmark observations, and known limits.
+
+## Large-file support (Phase 4.7)
+
+The engine-backed per-file maximum defaults to **2 GiB** (`MAX_ENGINE_UPLOAD_BYTES=2147483648` in the backend and `VITE_MAX_ENGINE_UPLOAD_BYTES=2147483648` in the frontend build environment). The backend setting can lower the ceiling, but cannot exceed the engine's 2 GiB compiled safety bound. Keep the frontend value at or below the backend value. The legacy Node-only multipart path retains its separate **100 MiB** default (`MAX_UPLOAD_BYTES`). Both paths remain independently bounded.
+
+Chunks remain sequential at 512 KiB; 2 GiB requires 4096 chunks. Engine aggregate private staging remains 10 GiB, with the existing eight-session and retained-file limits. A successful engine upload temporarily occupies private staging while Node writes and verifies its separate application-storage copy. Operators therefore need room on both volumes; application storage has no independent aggregate quota in this release. PostgreSQL file sizes are `BIGINT`, while application `Number` conversions are safe for the enforced 2 GiB ceiling. SHA-256/export/download remain streaming and no whole-file browser buffer is introduced.
+
+The configured limit does not by itself certify the full 2 GiB lifecycle. See `docs/PHASE_4_7_LARGE_FILE_SUPPORT.md` for exact tested sizes, run results, storage observations, benchmarks, and limitations. Large real-engine integration runs are opt-in through `RELAY_LARGE_FILE_TEST_SIZES_MIB=512,1024,2048` and require `RELAY_ENGINE_EXECUTABLE`; omitted sizes are not tested.

@@ -1,5 +1,4 @@
 import type { ApiErrorResponse, ResumableUploadRecord, ResumableUploadStatus, TransferUploadResult } from '../types/transfer';
-import { sha256Blob } from './sha256';
 
 const BASE = '/api/transfers/upload/engine';
 type Envelope<T> = { success: true; data: T };
@@ -41,9 +40,9 @@ export function fetchResumableStatus(record: ResumableUploadRecord): Promise<Res
   });
 }
 
-export async function putResumableChunk(record: ResumableUploadRecord, index: number, chunk: Blob,
+export async function putResumableChunk(record: ResumableUploadRecord, index: number, chunk: Blob, digest: string,
   onProgress: (loaded: number) => void, signal: AbortSignal): Promise<{ acceptedChunks: number; totalChunks: number }> {
-  const digest = await sha256Blob(chunk);
+  if (!/^[a-f0-9]{64}$/i.test(digest)) throw new Error('The chunk SHA-256 digest is invalid.');
   return await new Promise((resolve, reject) => {
     if (signal.aborted) { reject(new DOMException('Upload cancelled', 'AbortError')); return; }
     const xhr = new XMLHttpRequest();

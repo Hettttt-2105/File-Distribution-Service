@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { spawn, type ChildProcess } from 'node:child_process';
 import path from 'node:path';
-import { EngineClientError, EngineProtocolClient, type AuthenticatedEngineConnection, type EngineTransferStatus, type EngineBeginInput, type EngineChunkInput, type EngineChunkReceipt } from './engine-protocol';
+import { ENGINE_TRANSFER_IO_DEADLINE_MS, EngineClientError, EngineProtocolClient, type AuthenticatedEngineConnection, type EngineTransferStatus, type EngineBeginInput, type EngineChunkInput, type EngineChunkReceipt } from './engine-protocol';
 
 const STARTUP_DEADLINE_MS = 10_000;
 const SHUTDOWN_DEADLINE_MS = 5_000;
@@ -25,8 +25,11 @@ export interface EngineUploadLease {
     onMetadata: Parameters<AuthenticatedEngineConnection['exportTransfer']>[2],
     onChunk: Parameters<AuthenticatedEngineConnection['exportTransfer']>[3]): Promise<void>;
   releaseFinalized(transferId: string, fileId: string): Promise<boolean>;
+  diagnostics?(): { readonly engineState: EngineReadiness; readonly processRunning: boolean; readonly processId: number | null;
+    readonly controlSocketConnected: boolean; readonly uploadSocketConnected: boolean };
   release(): void;
 }
+const MAX_ENGINE_STDERR_BYTES = 8 * 1024;
 const DEFAULT_DEADLINES: EngineSupervisorDeadlines = {
   startupMs: STARTUP_DEADLINE_MS, shutdownMs: SHUTDOWN_DEADLINE_MS, terminateGraceMs: 1_000,
 };
@@ -41,9 +44,14 @@ export class EngineSupervisor {
   private restartAttempt = 0;
   private launchPromise: Promise<boolean> | undefined;
   private statusQuery: Promise<EngineTransferStatus> | undefined;
+  private statusQueueTail: Promise<void> = Promise.resolve();
+  private queuedLeaseStatusCount = 0;
   private readonly uploadSlots = new Set<number>();
   private readonly readinessWaiters = new Set<() => void>();
-  private readonly protocol = new EngineProtocolClient();
+  private readonly expectedExits = new WeakSet<ChildProcess>();
+  // Status shares the engine store mutex with durable writes, so a bounded
+  // transfer-sized deadline avoids killing a healthy child behind slow fsync.
+  private readonly protocol = new EngineProtocolClient(ENGINE_TRANSFER_IO_DEADLINE_MS);
 
   constructor(private readonly config: EngineSupervisorConfig,
               private readonly deadlines: EngineSupervisorDeadlines = DEFAULT_DEADLINES) {
@@ -51,6 +59,11 @@ export class EngineSupervisor {
   }
 
   get status(): EngineReadiness { return this.readiness; }
+  get diagnosticState() {
+    return { engineState: this.readiness, processRunning: this.child !== undefined && this.child.exitCode === null && this.child.signalCode === null,
+      processId: this.child?.pid ?? null, controlSocketConnected: this.connection?.connected ?? false,
+      uploadSocketsConnected: this.uploadConnections.filter((connection) => connection.connected).length };
+  }
   private setReadiness(value: EngineReadiness): void {
     this.readiness = value;
     for (const wake of [...this.readinessWaiters]) wake();
@@ -91,6 +104,7 @@ export class EngineSupervisor {
     }
     const child = this.child;
     if (!child) { for (const connection of this.uploadConnections) connection.destroy(); this.uploadConnections = []; return; }
+    this.expectedExits.add(child);
     const exited = waitForExit(child);
     try {
       await this.connection?.shutdown();
@@ -106,6 +120,13 @@ export class EngineSupervisor {
   }
 
   async getTransferStatus(transferId: string): Promise<EngineTransferStatus> {
+    if (this.queuedLeaseStatusCount > 0)
+      throw new EngineClientError('REQUEST_IN_PROGRESS', 'an engine status request is already queued');
+    return this.executeTransferStatus(transferId);
+  }
+
+  private async executeTransferStatus(transferId: string): Promise<EngineTransferStatus> {
+    if (this.readiness !== 'up' || !this.connection?.connected) await this.waitForReadyConnection();
     const child = this.child;
     const connection = this.connection;
     if (this.readiness !== 'up' || !child || child.exitCode !== null || child.signalCode !== null || !connection?.connected)
@@ -122,6 +143,27 @@ export class EngineSupervisor {
     } finally {
       if (this.statusQuery === query) this.statusQuery = undefined;
     }
+  }
+
+  private getTransferStatusForLease(transferId: string): Promise<EngineTransferStatus> {
+    const maximum = this.config.maxConcurrentUploads ?? 2;
+    if (this.queuedLeaseStatusCount >= maximum)
+      return Promise.reject(new EngineClientError('REQUEST_IN_PROGRESS', 'engine status queue is full'));
+    this.queuedLeaseStatusCount++;
+    const previous = this.statusQueueTail;
+    let release!: () => void;
+    this.statusQueueTail = new Promise<void>((resolve) => { release = resolve; });
+    return (async () => {
+      try {
+        await previous;
+        // An external control status may have started while this lease waited.
+        while (this.statusQuery) await this.statusQuery.catch(() => undefined);
+        return await this.executeTransferStatus(transferId);
+      } finally {
+        this.queuedLeaseStatusCount--;
+        release();
+      }
+    })();
   }
 
   acquireUploadLease(): EngineUploadLease {
@@ -146,10 +188,14 @@ export class EngineSupervisor {
       chunk: async (input) => (await current()).sendChunk(input),
       finalize: async (transferId, fileId) => (await current()).finalizeTransfer(transferId, fileId),
       abort: async (transferId, fileId) => (await current()).abortTransfer(transferId, fileId),
-      status: async (transferId) => (await current()).getTransferStatus(transferId),
+      status: async (transferId) => {
+        if (released) throw new EngineClientError('ENGINE_UNAVAILABLE', 'transfer engine connection is unavailable');
+        return this.getTransferStatusForLease(transferId);
+      },
       export: async (transferId, fileId, onMetadata, onChunk) =>
         (await current()).exportTransfer(transferId, fileId, onMetadata, onChunk),
       releaseFinalized: async (transferId, fileId) => (await current()).releaseFinalized(transferId, fileId),
+      diagnostics: () => ({ ...this.diagnosticState, uploadSocketConnected: this.uploadConnections[slot]?.connected ?? false }),
       release: () => { if (!released) { released = true; this.uploadSlots.delete(slot); } },
     };
   }
@@ -171,14 +217,22 @@ export class EngineSupervisor {
         '--service', '--host', '127.0.0.1', '--port', '0', '--storage-root', path.resolve(this.config.storageRoot),
         '--worker-threads', String((this.config.maxConcurrentUploads ?? 2) + 1),
       ], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, shell: false, env: this.childEnvironment() });
-    } catch {
+    } catch (error) {
       secret.fill(0);
       this.setReadiness('down');
-      console.error('[engine] startup or authentication failed');
+      safeConsoleError('[engine] process spawn failed', { phase: 'SPAWN', reason: safeReason(error), restarting: true });
       return false;
     }
     this.child = child;
-    this.watchExit(child);
+    let stderrTail = Buffer.alloc(0);
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      try {
+        const next = Buffer.concat([stderrTail, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
+        stderrTail = next.length > MAX_ENGINE_STDERR_BYTES ? Buffer.from(next.subarray(next.length - MAX_ENGINE_STDERR_BYTES)) : next;
+      } catch { /* Diagnostic capture must never interfere with draining stderr. */ }
+    });
+    const diagnosticStderr = (): string => formatStderr(stderrTail, secret);
+    this.watchExit(child, diagnosticStderr);
     child.stdin?.on('error', () => undefined);
     let port: number;
     try {
@@ -222,40 +276,57 @@ export class EngineSupervisor {
       secret.fill(0);
       return true;
     } catch (error) {
+      const stderrAtFailure = diagnosticStderr();
+      const reasonAtFailure = formatStderr(Buffer.from(safeReason(error)), secret);
       secret.fill(0);
       this.setReadiness('down');
       for (const uploadConnection of this.uploadConnections) uploadConnection.destroy();
       this.uploadConnections = [];
+      this.expectedExits.add(child);
       child.kill();
       await withTimeout(waitForExit(child), 1_000);
       if (this.child === child) this.child = undefined;
-      console.error('[engine] startup or authentication failed');
+      safeConsoleError('[engine] startup or authentication failed', {
+        phase: 'STARTUP', reason: reasonAtFailure, processState: 'terminating after startup failure', stderrTail: stderrAtFailure,
+      });
       return false;
     }
   }
 
-  private watchExit(child: ChildProcess): void {
-    child.once('exit', () => {
+  private watchExit(child: ChildProcess, stderr: () => string): void {
+    child.once('exit', (code: number | null, signal: NodeJS.Signals | null) => {
       if (this.child !== child) return;
+      const intentional = this.expectedExits.has(child) || this.stopRequested;
       this.child = undefined;
       this.connection?.destroy();
       this.connection = undefined;
       for (const uploadConnection of this.uploadConnections) uploadConnection.destroy();
       this.uploadConnections = [];
       this.setReadiness('down');
-      if (!this.stopRequested) this.scheduleRestart();
+      if (!intentional) {
+        safeConsoleError('[engine] process exited unexpectedly', { exitCode: code, signal, stderrTail: stderr(), restarting: true });
+        this.scheduleRestart();
+      } else if (this.stopRequested) {
+        safeConsoleInfo('[engine] process stopped intentionally', { exitCode: code, signal });
+      }
     });
-    child.once('error', () => {
+    child.once('error', (error: Error) => {
       if (this.child !== child) return;
+      safeConsoleError('[engine] process error', { phase: 'PROCESS', reason: safeReason(error), stderrTail: stderr(), restarting: !this.stopRequested });
+      this.child = undefined;
       this.setReadiness('down');
       this.connection?.destroy();
       this.connection = undefined;
+      for (const uploadConnection of this.uploadConnections) uploadConnection.destroy();
+      this.uploadConnections = [];
+      if (!this.stopRequested) this.scheduleRestart();
     });
   }
 
   private scheduleRestart(): void {
     if (this.stopRequested || this.restartTimer || this.child) return;
     const wait = Math.min(RESTART_MAX_MS, RESTART_BASE_MS * (2 ** this.restartAttempt++));
+    safeConsoleWarn('[engine] restart scheduled', { delayMs: wait, attempt: this.restartAttempt, engineState: this.readiness });
     this.restartTimer = setTimeout(() => {
       this.restartTimer = undefined;
       void this.launchOnce().then((ready) => { if (!ready) this.scheduleRestart(); });
@@ -271,6 +342,20 @@ export class EngineSupervisor {
   }
 }
 
+function formatStderr(bytes: Buffer, secret: Buffer): string {
+  let value = bytes.toString('utf8');
+  for (const token of [secret.toString('hex'), secret.toString('base64')]) if (token.length > 0) value = value.split(token).join('[redacted]');
+  value = value.replace(/[0-9a-f]{64}/gi, '[redacted-token-or-digest]')
+    .replace(/[A-Za-z0-9_-]{43}/g, '[redacted-capability]');
+  return value.replace(/[^\x09\x0a\x0d\x20-\x7e]/g, '?').trim().slice(-MAX_ENGINE_STDERR_BYTES);
+}
+function safeReason(error: unknown): string {
+  return error instanceof Error ? error.message.replace(/[\r\n\t]/g, ' ').slice(0, 300) : 'unknown error';
+}
+function safeConsoleError(message: string, details: unknown): void { try { console.error(message, details); } catch { /* Logging must not affect process control. */ } }
+function safeConsoleWarn(message: string, details: unknown): void { try { console.warn(message, details); } catch { /* Logging must not affect process control. */ } }
+function safeConsoleInfo(message: string, details: unknown): void { try { console.info(message, details); } catch { /* Logging must not affect process control. */ } }
+
 function waitForReadyPort(child: ChildProcess): Promise<number> {
   return new Promise((resolve, reject) => {
     let output = '';
@@ -284,7 +369,6 @@ function waitForReadyPort(child: ChildProcess): Promise<number> {
     const onExit = (): void => { cleanup(); reject(new Error('engine exited before readiness')); };
     const cleanup = (): void => { child.stdout?.off('data', onData); child.off('error', onError); child.off('exit', onExit); };
     child.stdout?.on('data', onData);
-    child.stderr?.on('data', () => undefined);
     child.once('error', onError);
     child.once('exit', onExit);
   });

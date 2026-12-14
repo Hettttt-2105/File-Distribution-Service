@@ -36,9 +36,10 @@ async function startServer(): Promise<void> {
   }, transfers: {
     service: new TransferService(transferRepository, applicationStorage, { maxUploadBytes: env.maxUploadBytes }),
     maxUploadBytes: env.maxUploadBytes,
+    maxEngineUploadBytes: env.maxEngineUploadBytes,
     uploadTimeoutMs: env.uploadTimeoutMs,
     engineUpload: { enabled: env.engineUploadsEnabled,
-      service: new EngineUploadService(transferRepository, env.maxUploadBytes),
+      service: new EngineUploadService(transferRepository, env.maxEngineUploadBytes),
       publication: enginePublication,
       supervisor: engineSupervisor },
   } });

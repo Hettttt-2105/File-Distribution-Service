@@ -193,6 +193,10 @@ void test_config_defaults() {
     const relay::engine::EngineConfig config;
     check(config.worker_threads == 4, "default worker count is four");
     check(config.max_frame_bytes == 8U * 1024U * 1024U, "default frame limit is 8 MiB");
+    check(config.max_file_bytes == 2ULL * 1024ULL * 1024ULL * 1024ULL,
+          "default per-file limit is 2 GiB");
+    check(config.max_file_bytes == 2ULL * 1024ULL * 1024ULL * 1024ULL,
+          "default per-file limit is 2 GiB");
     check(config.max_transfer_sessions == 8, "default in-memory session cap is eight");
     check(config.max_total_staging_bytes == 10ULL * 1024ULL * 1024ULL * 1024ULL,
           "default aggregate staging limit is 10 GiB");

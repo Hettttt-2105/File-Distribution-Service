@@ -3,6 +3,11 @@ import type { StorageAdapter } from '../../storage/storage.interface';
 import { AppError } from '../../utils/app-error';
 import type { CompletedTransfer, EnginePublicationRecord, TransferRepository } from './transfer.repository';
 
+function engineErrorCode(error: unknown): string {
+  return typeof error === 'object' && error !== null && 'code' in error ? String(error.code) :
+    error instanceof Error ? error.name : 'UNKNOWN';
+}
+
 export class EnginePublicationService {
   constructor(private readonly repository: TransferRepository, private readonly storage: StorageAdapter) {}
 
@@ -28,13 +33,14 @@ export class EnginePublicationService {
     try {
       if (await lease.releaseFinalized(transferId, fileId)) await this.repository.markEngineReleased(transferId, fileId);
     } catch (error) {
-      const code = typeof error === 'object' && error !== null && 'code' in error ? String(error.code) : 'release_failed';
-      console.warn('[engine] Published artifact release remains pending', code);
+      try { console.warn('[engine] Published artifact release remains pending', { operation: 'RELEASE', phase: 'AFTER_PUBLICATION',
+        transferId, fileId, errorCode: engineErrorCode(error), engine: lease.diagnostics?.(), safeToRetry: true }); } catch { /* Logging must not affect publication. */ }
     }
     return completed;
   }
 
   async exportArtifact(record: EnginePublicationRecord, lease: EngineUploadLease): Promise<void> {
+    const startedAt = Date.now();
     try {
       await this.storage.publishExport(record.storageKey, record.sizeBytes, record.sha256, async (writeChunk) => {
         let sawMetadata = false;
@@ -51,6 +57,9 @@ export class EnginePublicationService {
         if (!sawMetadata) throw new AppError('The engine omitted export metadata', 502, 'ENGINE_EXPORT_INVALID', false);
       });
     } catch (error) {
+      try { console.error('[engine] export failed', { operation: 'EXPORT', phase: 'STREAM_AND_VERIFY',
+        transferId: record.transferId, fileId: record.fileId, errorCode: engineErrorCode(error), elapsedMs: Date.now() - startedAt,
+        engine: lease.diagnostics?.(), safeToRetry: true }); } catch { /* Logging must not affect publication. */ }
       if (error instanceof AppError) throw error;
       throw new AppError('The file could not be safely exported from the transfer engine', 503, 'ENGINE_EXPORT_FAILED', false);
     }

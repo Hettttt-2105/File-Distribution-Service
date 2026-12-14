@@ -5,7 +5,8 @@ const HEADER_SIZE = 14;
 const VERSION = 2;
 const AUTH_DEADLINE_MS = 2_000;
 const IO_DEADLINE_MS = 2_000;
-const TRANSFER_IO_DEADLINE_MS = 30_000;
+export const ENGINE_TRANSFER_IO_DEADLINE_MS = 30_000;
+const TRANSFER_IO_DEADLINE_MS = ENGINE_TRANSFER_IO_DEADLINE_MS;
 const MAX_BUFFERED_FRAME_BYTES = 2 * (1_048_576 + HEADER_SIZE);
 const CONTEXT = Buffer.from('relay-loopback-tcp', 'utf8');
 
@@ -21,8 +22,15 @@ export interface EngineChunkReceipt { readonly transferId: string; readonly file
 export type EngineClientErrorCode = 'ENGINE_UNAVAILABLE' | 'AUTHENTICATION_FAILED' | 'REQUEST_TIMEOUT' |
   'CONNECTION_CLOSED' | 'PROTOCOL_ERROR' | 'ENGINE_REPORTED_FAILURE' | 'REQUEST_IN_PROGRESS';
 
+export interface EngineClientErrorDiagnostics {
+  readonly elapsedMs: number;
+  readonly timeoutMs: number;
+  readonly socketConnected: boolean;
+}
+
 export class EngineClientError extends Error {
-  constructor(readonly code: EngineClientErrorCode, message: string, readonly engineCode?: number) { super(message); this.name = 'EngineClientError'; }
+  constructor(readonly code: EngineClientErrorCode, message: string, readonly engineCode?: number,
+    readonly diagnostics?: EngineClientErrorDiagnostics) { super(message); this.name = 'EngineClientError'; }
 }
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -102,6 +110,8 @@ export class EngineProtocolClient {
   private readonly clientNonces = new Set<string>();
   private readonly serverNonces = new Set<string>();
 
+  constructor(private readonly statusIoDeadlineMs = IO_DEADLINE_MS) {}
+
   async connectAndAuthenticate(port: number, secret: Buffer): Promise<AuthenticatedEngineConnection> {
     if (secret.length !== 32) throw new Error('engine startup secret must contain 32 bytes');
     const socket = net.createConnection({ host: '127.0.0.1', port });
@@ -137,7 +147,7 @@ export class EngineProtocolClient {
       if (authOk.version !== VERSION || authOk.opcode !== 0x08 || authOk.requestId !== id || authOk.payload.length !== 32 ||
           !timingSafeEqual(authOk.payload, makeProof(secret, 'relay/engine-auth/complete/v2', clientNonce, serverNonce)))
         throw new Error('engine did not confirm mutual authentication');
-      const connection = new AuthenticatedEngineConnection(socket, reader);
+      const connection = new AuthenticatedEngineConnection(socket, reader, this.statusIoDeadlineMs);
       await connection.ping();
       return connection;
     } catch (error) {
@@ -169,15 +179,16 @@ async function readFrame(reader: ByteReader, deadline: number): Promise<{version
 export class AuthenticatedEngineConnection {
   private requestId = 1;
   private busy = false;
-  constructor(private readonly socket: Socket, private readonly reader: ByteReader) {}
+  constructor(private readonly socket: Socket, private readonly reader: ByteReader,
+    private readonly statusIoDeadlineMs = IO_DEADLINE_MS) {}
 
-  async ping(): Promise<void> { await this.exchange(0x01, 0x02); }
+  async ping(): Promise<void> { await this.withExclusive(() => this.exchange(0x01, 0x02), IO_DEADLINE_MS); }
 
   async shutdown(): Promise<void> {
     await this.withExclusive(async () => {
       await this.exchange(0x04, 0x04);
       this.socket.end();
-    });
+    }, IO_DEADLINE_MS);
   }
 
   async getTransferStatus(transferId: string): Promise<EngineTransferStatus> {
@@ -187,14 +198,14 @@ export class AuthenticatedEngineConnection {
       const payload = Buffer.alloc(38);
       payload.writeUInt16BE(36, 0);
       Buffer.from(normalizedId, 'ascii').copy(payload, 2);
-      const response = await this.exchange(0x19, undefined, payload);
+      const response = await this.exchange(0x19, undefined, payload, this.statusIoDeadlineMs);
       if (response.opcode === 0x16) {
         decodeTransferError(response.payload);
         throw new EngineClientError('ENGINE_REPORTED_FAILURE', 'engine rejected the transfer status request');
       }
       if (response.opcode !== 0x1a) throw new EngineClientError('PROTOCOL_ERROR', 'unexpected engine response opcode');
       return decodeTransferStatus(response.payload, normalizedId);
-    });
+    }, this.statusIoDeadlineMs);
   }
 
   async beginTransfer(input: EngineBeginInput): Promise<void> {
@@ -209,11 +220,12 @@ export class AuthenticatedEngineConnection {
       if (response.opcode === 0x16) throw engineFailure(response.payload);
       if (response.opcode !== 0x11) throw new EngineClientError('PROTOCOL_ERROR', 'unexpected BEGIN_TRANSFER response');
       const reader = new PayloadReader(response.payload);
-      if (reader.string(36).toLowerCase() !== input.transferId.toLowerCase() ||
-          reader.string(36).toLowerCase() !== input.fileId.toLowerCase() || reader.u32() !== input.chunkSize ||
-          reader.u64() !== input.totalChunks || reader.u8() !== 1 || !reader.done())
+      const transferId = reader.string(36).toLowerCase(); const fileId = reader.string(36).toLowerCase();
+      const chunkSize = reader.u32(); const totalChunks = reader.u64(); const state = reader.u8();
+      if (transferId !== input.transferId.toLowerCase() || fileId !== input.fileId.toLowerCase() ||
+          chunkSize !== input.chunkSize || totalChunks !== input.totalChunks || ![1, 2, 3, 4].includes(state) || !reader.done())
         throw new EngineClientError('PROTOCOL_ERROR', 'BEGIN_TRANSFER acknowledgement does not match request');
-    });
+    }, TRANSFER_IO_DEADLINE_MS);
   }
 
   async sendChunk(input: EngineChunkInput): Promise<EngineChunkReceipt> {
@@ -233,7 +245,7 @@ export class AuthenticatedEngineConnection {
           fileId.toLowerCase() !== input.fileId.toLowerCase() || index !== input.index || accepted !== 1 || errorCode !== 0)
         throw new EngineClientError('PROTOCOL_ERROR', 'CHUNK_ACK does not match the sent chunk');
       return { transferId, fileId, index };
-    });
+    }, TRANSFER_IO_DEADLINE_MS);
   }
 
   async finalizeTransfer(transferId: string, fileId: string): Promise<void> {
@@ -247,7 +259,7 @@ export class AuthenticatedEngineConnection {
       if (reader.string(36).toLowerCase() !== transferId.toLowerCase() || reader.string(36).toLowerCase() !== fileId.toLowerCase() ||
           reader.u8() !== 1 || reader.u64() !== 0n || !reader.done())
         throw new EngineClientError('PROTOCOL_ERROR', 'FINALIZE_TRANSFER was not confirmed');
-    });
+    }, TRANSFER_IO_DEADLINE_MS);
   }
 
   async abortTransfer(transferId: string, fileId: string): Promise<boolean> {
@@ -262,7 +274,7 @@ export class AuthenticatedEngineConnection {
         throw new EngineClientError('PROTOCOL_ERROR', 'ABORT_TRANSFER acknowledgement identity mismatch');
       const removed = reader.u8(); if (removed > 1 || !reader.done()) throw new EngineClientError('PROTOCOL_ERROR', 'malformed ABORT_TRANSFER acknowledgement');
       return removed === 1;
-    });
+    }, TRANSFER_IO_DEADLINE_MS);
   }
 
   async exportTransfer(transferId: string, fileId: string,
@@ -317,7 +329,7 @@ export class AuthenticatedEngineConnection {
       const ack = await readFrame(this.reader, deadline);
       if (ack.version !== VERSION || ack.requestId !== id || ack.opcode !== 0x22 || !ack.payload.equals(ackPayload))
         throw new Error('engine did not confirm the export completion acknowledgement');
-    });
+    }, TRANSFER_IO_DEADLINE_MS * 30);
   }
 
   async releaseFinalized(transferId: string, fileId: string): Promise<boolean> {
@@ -334,7 +346,7 @@ export class AuthenticatedEngineConnection {
       const removed = reader.u8();
       if (removed !== 1 || !reader.done()) throw new Error('RELEASE_FINALIZED was not confirmed');
       return true;
-    });
+    }, TRANSFER_IO_DEADLINE_MS);
   }
 
   destroy(): void { this.socket.destroy(); }
@@ -357,18 +369,22 @@ export class AuthenticatedEngineConnection {
     return response;
   }
 
-  private async withExclusive<T>(action: () => Promise<T>): Promise<T> {
+  private async withExclusive<T>(action: () => Promise<T>, timeoutMs = IO_DEADLINE_MS): Promise<T> {
     if (this.busy) throw new EngineClientError('REQUEST_IN_PROGRESS', 'an engine request is already in progress');
     this.busy = true;
+    const startedAt = Date.now();
     try { return await action(); }
     catch (error) {
       if (!(error instanceof EngineClientError) || error.code !== 'ENGINE_REPORTED_FAILURE') this.socket.destroy();
-      if (error instanceof EngineClientError) throw error;
+      const diagnostics = { elapsedMs: Date.now() - startedAt, timeoutMs,
+        socketConnected: !this.socket.destroyed };
+      if (error instanceof EngineClientError)
+        throw new EngineClientError(error.code, error.message, error.engineCode, error.diagnostics ?? diagnostics);
       const message = error instanceof Error ? error.message : '';
       const code: EngineClientErrorCode = /deadline/i.test(message) ? 'REQUEST_TIMEOUT' :
         /disconnect|closed|socket|reset|pipe/i.test(message) ? 'CONNECTION_CLOSED' : 'PROTOCOL_ERROR';
       throw new EngineClientError(code, code === 'REQUEST_TIMEOUT' ? 'engine request deadline expired' :
-        code === 'CONNECTION_CLOSED' ? 'engine connection closed during request' : 'engine protocol request failed');
+        code === 'CONNECTION_CLOSED' ? 'engine connection closed during request' : 'engine protocol request failed', undefined, diagnostics);
     } finally { this.busy = false; }
   }
 }

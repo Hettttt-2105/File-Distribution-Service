@@ -264,10 +264,10 @@ describe('authenticated engine status protocol', () => {
 
   it('bounds request timeout and reports a peer closing during status receive', async () => {
     const stalled = await authenticatedStatusServer(() => undefined);
-    const connection = await new EngineProtocolClient().connectAndAuthenticate(stalled.port, stalled.secret);
+    const connection = await new EngineProtocolClient(50).connectAndAuthenticate(stalled.port, stalled.secret);
     const pending = connection.getTransferStatus(TRANSFER_ID);
     await expect(connection.getTransferStatus(TRANSFER_ID)).rejects.toMatchObject({ code: 'REQUEST_IN_PROGRESS' });
-    await expect(pending).rejects.toMatchObject({ code: 'REQUEST_TIMEOUT' });
+    await expect(pending).rejects.toMatchObject({ code: 'REQUEST_TIMEOUT', diagnostics: { timeoutMs: 50, socketConnected: false } });
     connection.destroy();
 
     const closed = await authenticatedStatusServer((socket) => socket.destroy());
@@ -278,7 +278,7 @@ describe('authenticated engine status protocol', () => {
 });
 
 describe('authenticated engine chunk protocol', () => {
-  it('validates BEGIN, CHUNK_ACK, FINALIZE, and ABORT response identities', async () => {
+  it('validates BEGIN, CHUNK_ACK, FINALIZE, and ABORT response identities while accepting resumed state', async () => {
     const secret = randomBytes(32);
     const fileId = '123e4567-e89b-12d3-a456-426614174001';
     let requestCount = 0;
@@ -291,7 +291,7 @@ describe('authenticated engine chunk protocol', () => {
         while (!socket.destroyed) {
           const request = await readFrame(socket); requestCount++;
           if (request.opcode === 0x10) {
-            const ack = Buffer.concat([stringWire(TRANSFER_ID), stringWire(fileId), u32Wire(4), u64Wire(1n), Buffer.from([1])]);
+            const ack = Buffer.concat([stringWire(TRANSFER_ID), stringWire(fileId), u32Wire(4), u64Wire(1n), Buffer.from([2])]);
             sendFrame(socket, 0x11, request.id, ack);
           } else if (request.opcode === 0x12) {
             const ack = Buffer.concat([stringWire(TRANSFER_ID), stringWire(fileId), u64Wire(0n), Buffer.from([1, 0, 0])]);
@@ -314,6 +314,26 @@ describe('authenticated engine chunk protocol', () => {
     await expect(connection.abortTransfer(TRANSFER_ID, fileId)).resolves.toBe(true);
     expect(requestCount).toBe(4);
     connection.destroy();
+  });
+
+  it('rejects failed or releasing states in a BEGIN acknowledgement', async () => {
+    for (const state of [5, 6]) {
+      const secret = randomBytes(32); const fileId = '123e4567-e89b-12d3-a456-426614174001';
+      const fake = await listen((socket) => {
+        void (async () => {
+          const init = await readFrame(socket); const clientNonce = init.payload; const serverNonce = randomBytes(32);
+          sendFrame(socket, 6, init.id, Buffer.concat([serverNonce, proof(secret, 'relay/engine-auth/server/v2', clientNonce, serverNonce)]));
+          await readFrame(socket); sendFrame(socket, 8, init.id, proof(secret, 'relay/engine-auth/complete/v2', clientNonce, serverNonce));
+          const ping = await readFrame(socket); sendFrame(socket, 2, ping.id);
+          const request = await readFrame(socket);
+          sendFrame(socket, 0x11, request.id, Buffer.concat([stringWire(TRANSFER_ID), stringWire(fileId), u32Wire(4), u64Wire(1n), Buffer.from([state])]));
+        })().catch((error: unknown) => socket.destroy(error as Error));
+      });
+      const connection = await new EngineProtocolClient().connectAndAuthenticate(fake.port, secret);
+      await expect(connection.beginTransfer({ transferId: TRANSFER_ID, fileId, fileSize: 4n, chunkSize: 4, totalChunks: 1n,
+        sha256: 'a'.repeat(64) })).rejects.toMatchObject({ code: 'PROTOCOL_ERROR' });
+      connection.destroy();
+    }
   });
 
   it('does not accept mismatched chunk acknowledgements', async () => {

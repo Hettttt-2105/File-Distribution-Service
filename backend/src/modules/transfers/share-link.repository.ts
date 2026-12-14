@@ -81,20 +81,31 @@ export class PostgresShareLinkRepository implements ShareLinkRepository {
         const transfer = await client.query<{
           status: string;
           expires_at: Date;
-          is_unexpired: boolean;
         }>(
-          `SELECT status, expires_at, expires_at > NOW() AS is_unexpired
+          `SELECT status, expires_at
            FROM transfers WHERE id = $1 FOR UPDATE`,
           [transferId]
         );
         const transferRow = transfer.rows[0];
         if (!transferRow) throw new AppError('Transfer is unavailable for sharing', 404, 'TRANSFER_UNAVAILABLE');
-        if (transferRow.status !== 'READY' || !transferRow.is_unexpired) {
+        const expiry = await client.query<{ is_unexpired: boolean }>(
+          'SELECT $1::timestamptz > clock_timestamp() AS is_unexpired', [transferRow.expires_at]
+        );
+        if (transferRow.status !== 'READY' || !expiry.rows[0]?.is_unexpired) {
           throw new AppError('Transfer is unavailable for sharing', 409, 'TRANSFER_NOT_SHAREABLE');
         }
 
+        // Keep the partial unique index useful for concurrent/direct inserts by
+        // archiving elapsed links before checking whether a live one exists.
+        // The transfer row lock serializes all creates for this transfer.
+        await client.query(
+          `UPDATE share_links SET revoked_at = clock_timestamp(), updated_at = clock_timestamp()
+           WHERE transfer_id = $1 AND revoked_at IS NULL AND expires_at <= clock_timestamp()`,
+          [transferId]
+        );
         const existing = await client.query(
-          'SELECT 1 FROM share_links WHERE transfer_id = $1 AND revoked_at IS NULL LIMIT 1',
+          `SELECT 1 FROM share_links
+           WHERE transfer_id = $1 AND revoked_at IS NULL AND expires_at > clock_timestamp() LIMIT 1`,
           [transferId]
         );
         if (existing.rowCount) {
@@ -110,7 +121,7 @@ export class PostgresShareLinkRepository implements ShareLinkRepository {
           status: ShareLinkStatus;
         }>(
           `INSERT INTO share_links (id, transfer_id, token_hash, expires_at)
-           VALUES ($1, $2, $3, LEAST($4::timestamptz, NOW() + INTERVAL '7 days'))
+           VALUES ($1, $2, $3, LEAST($4::timestamptz, clock_timestamp() + INTERVAL '7 days'))
            RETURNING id, transfer_id, created_at, expires_at, revoked_at, 'active'::text AS status`,
           [randomUUID(), transferId, tokenHash, transferRow.expires_at]
         );
@@ -131,8 +142,8 @@ export class PostgresShareLinkRepository implements ShareLinkRepository {
       status: ShareLinkStatus;
     }>(
       `SELECT sl.id, sl.transfer_id, sl.created_at, sl.expires_at, sl.revoked_at,
-         CASE WHEN sl.revoked_at IS NOT NULL THEN 'revoked'
-              WHEN sl.expires_at <= NOW() OR t.expires_at <= NOW() THEN 'expired'
+         CASE WHEN sl.expires_at <= NOW() OR t.expires_at <= NOW() THEN 'expired'
+              WHEN sl.revoked_at IS NOT NULL THEN 'revoked'
               ELSE 'active' END AS status
        FROM share_links sl JOIN transfers t ON t.id = sl.transfer_id
        WHERE sl.transfer_id = $1 ORDER BY sl.created_at DESC`,
@@ -155,8 +166,8 @@ export class PostgresShareLinkRepository implements ShareLinkRepository {
        FROM transfers t
        WHERE sl.transfer_id = $1 AND sl.id = $2 AND t.id = sl.transfer_id
        RETURNING sl.id, sl.transfer_id, sl.created_at, sl.expires_at, sl.revoked_at,
-         CASE WHEN sl.revoked_at IS NOT NULL THEN 'revoked'
-              WHEN sl.expires_at <= NOW() OR t.expires_at <= NOW() THEN 'expired'
+         CASE WHEN sl.expires_at <= NOW() OR t.expires_at <= NOW() THEN 'expired'
+              WHEN sl.revoked_at IS NOT NULL THEN 'revoked'
               ELSE 'active' END AS status`,
       [transferId, shareLinkId]
     );

@@ -19,7 +19,10 @@ export function createUploadController(dependencies: UploadControllerDependencie
         headers: req.headers,
         preservePath: true,
         limits: {
-          fileSize: dependencies.maxUploadBytes,
+          // Busboy emits `limit` as soon as the configured count is reached.
+          // Permit one sentinel byte so an exactly-at-limit file is accepted;
+          // TransferService still rejects any byte beyond maxUploadBytes.
+          fileSize: dependencies.maxUploadBytes + 1,
           files: 1,
           fields: 0,
           parts: 2,

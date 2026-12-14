@@ -7,7 +7,15 @@ describe('backend environment validation', () => {
       NODE_ENV: 'test',
       PORT: '5055',
       DATABASE_URL: 'postgresql://user:pass@localhost:5432/relay',
-    })).toMatchObject({ nodeEnv: 'test', port: 5055 });
+    })).toMatchObject({ nodeEnv: 'test', port: 5055, maxUploadBytes: 104_857_600, maxEngineUploadBytes: 2_147_483_648 });
+  });
+
+  it('keeps Node compatibility uploads separately bounded and allows a lower engine file cap', () => {
+    expect(parseEnvironment({ NODE_ENV: 'test', DATABASE_URL: 'postgresql://user:pass@localhost/relay',
+      MAX_UPLOAD_BYTES: '104857600', MAX_ENGINE_UPLOAD_BYTES: '536870912' }))
+      .toMatchObject({ maxUploadBytes: 104_857_600, maxEngineUploadBytes: 536_870_912 });
+    expect(() => parseEnvironment({ NODE_ENV: 'test', DATABASE_URL: 'postgresql://user:pass@localhost/relay',
+      MAX_ENGINE_UPLOAD_BYTES: '2147483649' })).toThrow(/MAX_ENGINE_UPLOAD_BYTES/);
   });
 
   it('rejects missing required database configuration', () => {

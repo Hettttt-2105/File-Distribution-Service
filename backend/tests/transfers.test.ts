@@ -324,6 +324,15 @@ describe('single-file upload flow', () => {
     await expect(readdir(path.join(context.root, 'final'))).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  it('accepts a Node-only upload exactly at its configured byte limit', async () => {
+    const context = await createUploadTestContext(5);
+    const payload = Buffer.from('12345');
+    const response = await request(context.app).post('/api/transfers/upload')
+      .attach('file', payload, 'limit.bin').expect(201);
+    expect(response.body.data.sizeBytes).toBe(5);
+    expect([...context.repository.rows.values()][0]?.status).toBe('READY');
+  });
+
   it('rejects a request with no file', async () => {
     const context = await createUploadTestContext();
     const boundary = 'relay-empty-form';

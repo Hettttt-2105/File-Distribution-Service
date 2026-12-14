@@ -63,6 +63,17 @@ class Sha256 {
   }
 }
 
+async function sha256Bytes(bytes: Uint8Array): Promise<string> {
+  if (globalThis.crypto?.subtle) {
+    const input = bytes.slice();
+    const digest = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', input));
+    return [...digest].map((value) => value.toString(16).padStart(2, '0')).join('');
+  }
+  const hash = new Sha256();
+  hash.update(bytes);
+  return hash.digest();
+}
+
 export async function sha256File(file: Blob, onProgress?: (bytes: number) => void, signal?: AbortSignal): Promise<string> {
   const hash = new Sha256();
   const sliceBytes = 1024 * 1024;
@@ -74,8 +85,21 @@ export async function sha256File(file: Blob, onProgress?: (bytes: number) => voi
   return hash.digest();
 }
 
-export async function sha256Blob(blob: Blob): Promise<string> {
+export async function sha256FileWithChunks(file: Blob, chunkBytes = 512 * 1024,
+  onProgress?: (bytes: number) => void, signal?: AbortSignal): Promise<{ sha256: string; chunkDigests: string[] }> {
+  if (!Number.isSafeInteger(chunkBytes) || chunkBytes <= 0) throw new RangeError('chunkBytes must be a positive safe integer');
   const hash = new Sha256();
-  hash.update(new Uint8Array(await blob.arrayBuffer()));
-  return hash.digest();
+  const chunkDigests: string[] = [];
+  for (let offset = 0; offset < file.size; offset += chunkBytes) {
+    if (signal?.aborted) throw new DOMException('Upload cancelled', 'AbortError');
+    const bytes = new Uint8Array(await file.slice(offset, Math.min(file.size, offset + chunkBytes)).arrayBuffer());
+    hash.update(bytes);
+    chunkDigests.push(await sha256Bytes(bytes));
+    onProgress?.(Math.min(file.size, offset + bytes.length));
+  }
+  return { sha256: hash.digest(), chunkDigests };
+}
+
+export async function sha256Blob(blob: Blob): Promise<string> {
+  return sha256Bytes(new Uint8Array(await blob.arrayBuffer()));
 }

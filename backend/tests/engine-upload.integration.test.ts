@@ -82,9 +82,9 @@ describe('real C++ engine-backed upload', () => {
     const repository = new IntegrationRepository();
     const appStorage = new LocalStorageAdapter(nodeRoot);
     const app = createApp({ transfers: {
-      service: new TransferService(repository, appStorage, { maxUploadBytes: 2_000_000 }),
-      maxUploadBytes: 2_000_000,
-      engineUpload: { enabled: true, supervisor, service: new EngineUploadService(repository, 2_000_000),
+      service: new TransferService(repository, appStorage, { maxUploadBytes: 700_001 }),
+      maxUploadBytes: 700_001,
+      engineUpload: { enabled: true, supervisor, service: new EngineUploadService(repository, 700_001),
         publication: new EnginePublicationService(repository, appStorage) },
     } });
     const bytes = Buffer.alloc(700_001);
@@ -148,8 +148,9 @@ describe('real C++ engine-backed upload', () => {
       const bytes = Buffer.from(text); const transferId = randomUUID(); const fileId = randomUUID();
       const managementToken = randomBytes(32).toString('base64url');
       const sha256 = createHash('sha256').update(bytes).digest('hex');
-      await request(app).post('/api/transfers/upload/engine/resumable').send({ transferId, fileId, managementToken,
-        originalName: `${text}.txt`, mimeType: 'text/plain', sizeBytes: bytes.length, sha256 }).expect(201);
+      const metadata = { transferId, fileId, managementToken, originalName: `${text}.txt`, mimeType: 'text/plain',
+        sizeBytes: bytes.length, sha256 };
+      await request(app).post('/api/transfers/upload/engine/resumable').send(metadata).expect(201);
       const auth = { Authorization: `Bearer ${managementToken}` };
       const before = await request(app).get(`/api/transfers/upload/engine/${transferId}/${fileId}/status`).set(auth).expect(200);
       expect(before.body.data.acceptedChunks).toBe(0);
@@ -159,6 +160,8 @@ describe('real C++ engine-backed upload', () => {
         .set('Content-Length', String(bytes.length)).send(bytes);
       const firstAck = await sendChunk(); expect(firstAck.status, JSON.stringify(firstAck.body)).toBe(200);
       expect(firstAck.body.data.acceptedChunks).toBe(1);
+      // A browser reload repeats initiation with its saved capability. The engine ACKs the existing RECEIVING state.
+      await request(app).post('/api/transfers/upload/engine/resumable').send(metadata).expect(201);
       // Repeating a chunk after losing its ACK is an idempotent retry.
       expect((await sendChunk()).body.data.acceptedChunks).toBe(1);
       const ready = await request(app).post(`/api/transfers/upload/engine/${transferId}/${fileId}/finalize`).set(auth).expect(201);

@@ -12,7 +12,7 @@ struct EngineConfig {
     static constexpr std::size_t kDefaultWorkerThreads = 4;
     static constexpr std::size_t kDefaultMaxFrameBytes = 8U * 1024U * 1024U;
     static constexpr std::size_t kDefaultMaxPayloadBytes = 1024U * 1024U;
-    static constexpr std::uint64_t kDefaultMaxFileBytes = 10ULL * 1024ULL * 1024ULL * 1024ULL;
+    static constexpr std::uint64_t kDefaultMaxFileBytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
     static constexpr std::uint64_t kDefaultMaxTotalStagingBytes = 10ULL * 1024ULL * 1024ULL * 1024ULL;
     static constexpr std::size_t kDefaultMaxChunkBytes = 512U * 1024U;
     static constexpr std::uint64_t kDefaultMaxChunksPerTransfer = 20480;
@@ -36,7 +36,8 @@ struct EngineConfig {
     std::string host{"127.0.0.1"};
     std::uint16_t port{5056};
     std::uint32_t connection_timeout_ms{3000};
-    std::uint32_t io_timeout_ms{5000};
+    // Allow bounded backpressure while exporting to a slow application-storage sink.
+    std::uint32_t io_timeout_ms{30000};
     bool authenticated_service_mode{false};
 
     [[nodiscard]] common::EngineError validate() const;

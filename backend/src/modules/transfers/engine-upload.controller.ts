@@ -52,7 +52,10 @@ export function createEngineUploadController(dependencies: EngineUploadControlle
     let parser: ReturnType<typeof Busboy>;
     try {
       parser = Busboy({ headers: req.headers, preservePath: true,
-        limits: { fileSize: dependencies.maxUploadBytes, files: 1, fields: 0, parts: 2 } });
+        // Busboy marks a stream truncated when it reaches fileSize exactly.
+        // The service enforces the declared cap, so one sentinel byte avoids
+        // rejecting a valid upload whose size equals the configured maximum.
+        limits: { fileSize: dependencies.maxUploadBytes + 1, files: 1, fields: 0, parts: 2 } });
     } catch {
       res.setHeader('Connection', 'close');
       lease.release();

@@ -1,13 +1,14 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { Readable } from 'node:stream';
 import type { EngineUploadLease } from '../../engine/engine-supervisor';
-import { EngineClientError, type EngineTransferStatus } from '../../engine/engine-protocol';
+import { EngineClientError, type EngineChunkReceipt, type EngineTransferStatus } from '../../engine/engine-protocol';
 import { AppError } from '../../utils/app-error';
 import { generateOpaqueToken, hashOpaqueToken } from './token';
 import type { PendingTransferInput, TransferRepository } from './transfer.repository';
 
 export const ENGINE_CHUNK_BYTES = 512 * 1024;
 const ENGINE_MAX_CHUNKS = 20_480;
+const ENGINE_CONFLICT_ERROR_CODE = 8;
 
 export interface EngineUploadMetadata {
   readonly originalName: string;
@@ -31,6 +32,26 @@ export interface EngineUploadResult {
 function metadataMatches(status: EngineTransferStatus, size: number, chunks: number): boolean {
   return status.state !== 'NOT_FOUND' && status.expectedFileSize === BigInt(size) &&
     status.chunkSize === ENGINE_CHUNK_BYTES && status.totalChunks === BigInt(chunks);
+}
+
+function summarizeEngineFailure(error: unknown) {
+  if (error instanceof EngineClientError) return { code: error.code, engineCode: error.engineCode ?? null,
+    elapsedMs: error.diagnostics?.elapsedMs ?? null, timeoutMs: error.diagnostics?.timeoutMs ?? null,
+    socketConnected: error.diagnostics?.socketConnected ?? null };
+  return { code: 'UNKNOWN', engineCode: null, elapsedMs: null, timeoutMs: null, socketConnected: null,
+    errorType: error instanceof Error ? error.name : typeof error };
+}
+
+function recordBeginReconciliation(details: Record<string, unknown>): void {
+  try { console.error('[engine] resumable BEGIN reconciliation', details); } catch { /* Diagnostics must not affect upload control flow. */ }
+}
+
+function recordEngineFailure(operation: string, phase: string, transferId: string, error: unknown,
+  lease: EngineUploadLease, extra: Record<string, unknown> = {}): void {
+  try {
+    console.error('[engine] resumable operation failed', { operation, phase, transferId,
+      error: summarizeEngineFailure(error), engine: lease.diagnostics?.() ?? { engineState: 'unknown' }, ...extra });
+  } catch { /* Diagnostics must not affect upload control flow. */ }
 }
 
 export class EngineUploadService {
@@ -61,10 +82,42 @@ export class EngineUploadService {
       return { transferId: pending.transferId, fileId: pending.fileId, totalChunks, chunkSize: ENGINE_CHUNK_BYTES };
     const begin = { transferId: pending.transferId, fileId: pending.fileId, fileSize: BigInt(input.declaredSize),
       chunkSize: ENGINE_CHUNK_BYTES, totalChunks: BigInt(totalChunks), sha256: input.sha256.toLowerCase() };
+    const beginStartedAt = Date.now();
     try { await lease.begin(begin); }
-    catch (error) {
-      const status = await lease.status(pending.transferId).catch(() => undefined);
-      if (!status || status.state === 'NOT_FOUND' || !metadataMatches(status, input.declaredSize, totalChunks))
+    catch (beginError) {
+      const beginElapsedMs = Date.now() - beginStartedAt;
+      let status: EngineTransferStatus | undefined;
+      let reconciliationError: unknown;
+      const reconciliationStartedAt = Date.now();
+      try { status = await lease.status(pending.transferId); }
+      catch (error) { reconciliationError = error; }
+      const metadataMatchesRequest = status !== undefined && metadataMatches(status, input.declaredSize, totalChunks);
+      const acceptableState = status !== undefined && ['CREATED', 'RECEIVING', 'READY_TO_FINALIZE', 'FINALIZED'].includes(status.state);
+      const reconciledFound = metadataMatchesRequest && acceptableState;
+      let validationBeginError: unknown;
+      let confirmed = false;
+      if (reconciledFound) {
+        // Status omits file ID and whole-file digest. Only after status confirms
+        // an existing session do we repeat the exact idempotent BEGIN; its ACK
+        // proves that the engine accepted all metadata, including both fields.
+        try { await lease.begin(begin); confirmed = true; }
+        catch (error) { validationBeginError = error; }
+      }
+      const reconciliationResult = reconciliationError ? 'FAILED' : status?.state === 'NOT_FOUND' ? 'NOT_FOUND' :
+        status?.state === 'FAILED' ? 'FAILED' : !metadataMatchesRequest ? 'MISMATCH' :
+          !acceptableState ? 'INVALID_STATE' : validationBeginError instanceof EngineClientError &&
+            validationBeginError.engineCode === ENGINE_CONFLICT_ERROR_CODE ? 'METADATA_CONFLICT' :
+            validationBeginError ? 'VALIDATION_FAILED' : 'FOUND';
+      recordBeginReconciliation({ operation: 'BEGIN', phase: 'STATUS_RECONCILIATION', transferId: pending.transferId,
+        beginError: summarizeEngineFailure(beginError), beginElapsedMs,
+        reconciliation: reconciliationResult,
+        reconciliationError: reconciliationError ? summarizeEngineFailure(reconciliationError) : null,
+        metadataValidationError: validationBeginError ? summarizeEngineFailure(validationBeginError) : null,
+        reconciliationElapsedMs: Date.now() - reconciliationStartedAt,
+        engine: lease.diagnostics?.() ?? { engineState: 'unknown', controlSocketConnected: null, uploadSocketConnected: null },
+        foundState: status?.state ?? null, metadataMatched: metadataMatchesRequest,
+        safeToRetry: false, duplicateBeginSent: reconciledFound, duplicateBeginWasStatusGated: reconciledFound });
+      if (!confirmed)
         throw new AppError('The engine could not confirm resumable transfer creation; retry with the same transfer credentials', 503, 'ENGINE_OUTCOME_INDETERMINATE', false);
     }
     return { transferId: pending.transferId, fileId: pending.fileId, totalChunks, chunkSize: ENGINE_CHUNK_BYTES };
@@ -116,15 +169,23 @@ export class EngineUploadService {
       const bytes = Buffer.concat(chunks, length);
       const actualDigest = createHash('sha256').update(bytes).digest('hex');
       if (actualDigest.toLowerCase() !== digest.toLowerCase()) throw new AppError('Chunk SHA-256 does not match its body', 422, 'CHUNK_DIGEST_MISMATCH');
-      const status = await lease.status(transferId);
+      let status: EngineTransferStatus;
+      try { status = await lease.status(transferId); }
+      catch (error) { recordEngineFailure('CHUNK', 'PRE_WRITE_STATUS', transferId, error, lease, { chunkIndex: index, safeToRetry: true }); throw error; }
       if (status.state === 'NOT_FOUND' || !metadataMatches(status, metadata.sizeBytes, totalChunks) || !['CREATED', 'RECEIVING', 'READY_TO_FINALIZE'].includes(status.state))
         throw new AppError('The engine upload is not active', 409, 'UPLOAD_NOT_ACTIVE');
       if (BigInt(index) > status.acceptedChunks) throw new AppError('Chunks must be uploaded in order', 409, 'CHUNK_OUT_OF_ORDER');
       const offset = BigInt(index * ENGINE_CHUNK_BYTES);
-      const receipt = await lease.chunk({ transferId, fileId, index: BigInt(index), offset, bytes, sha256: actualDigest });
+      let receipt: EngineChunkReceipt;
+      try { receipt = await lease.chunk({ transferId, fileId, index: BigInt(index), offset, bytes, sha256: actualDigest }); }
+      catch (error) { recordEngineFailure('CHUNK', 'WRITE_OR_ACK', transferId, error, lease,
+        { chunkIndex: index, bytes: length, safeToRetry: true }); throw error; }
       if (receipt.index !== BigInt(index) || receipt.transferId.toLowerCase() !== transferId.toLowerCase() || receipt.fileId.toLowerCase() !== fileId.toLowerCase())
         throw new AppError('The engine returned an invalid chunk receipt', 502, 'ENGINE_PROTOCOL_ERROR', false);
-      const after = await lease.status(transferId);
+      let after: EngineTransferStatus;
+      try { after = await lease.status(transferId); }
+      catch (error) { recordEngineFailure('CHUNK', 'ACK_RECONCILIATION', transferId, error, lease,
+        { chunkIndex: index, safeToRetry: true }); throw error; }
       if (after.state === 'NOT_FOUND' || !metadataMatches(after, metadata.sizeBytes, totalChunks) || after.acceptedChunks < BigInt(index + 1))
         throw new AppError('The engine did not durably acknowledge this chunk', 503, 'ENGINE_OUTCOME_INDETERMINATE', false);
       return { acceptedChunks: Number(after.acceptedChunks), totalChunks };
@@ -139,18 +200,31 @@ export class EngineUploadService {
       if (!['UPLOADING', 'VERIFYING'].includes(metadata.transferStatus))
         throw new AppError('The upload is no longer active', 409, 'UPLOAD_NOT_ACTIVE');
       const totalChunks = Math.ceil(metadata.sizeBytes / ENGINE_CHUNK_BYTES);
-      let status = await lease.status(transferId);
+      let status: EngineTransferStatus;
+      try { status = await lease.status(transferId); }
+      catch (error) { recordEngineFailure('FINALIZE', 'PRE_FINALIZE_STATUS', transferId, error, lease, { safeToRetry: true }); throw error; }
       if (status.state === 'NOT_FOUND' || !metadataMatches(status, metadata.sizeBytes, totalChunks) || status.acceptedChunks !== BigInt(totalChunks))
         throw new AppError('The engine has not durably acknowledged every chunk', 409, 'UPLOAD_INCOMPLETE');
       const pending: PendingTransferInput = { transferId, fileId, originalName: metadata.originalName,
         storageKey: metadata.storageKey, mimeType: metadata.mimeType, managementTokenHash: hashOpaqueToken(capability) };
       if (metadata.transferStatus === 'UPLOADING') await this.repository.markVerifying(transferId, fileId, metadata.sizeBytes);
+      const finalizeStartedAt = Date.now();
       try { await lease.finalize(transferId, fileId); }
-      catch {
-        status = await lease.status(transferId);
-        if (status.state !== 'FINALIZED') throw new AppError('Engine finalization is indeterminate; retry status or finalize', 503, 'ENGINE_OUTCOME_INDETERMINATE', false);
+      catch (finalizeError) {
+        let reconciliationError: unknown;
+        try { status = await lease.status(transferId); }
+        catch (error) { reconciliationError = error; }
+        const finalized = !reconciliationError && status!.state === 'FINALIZED' &&
+          metadataMatches(status!, metadata.sizeBytes, totalChunks) && status!.acceptedChunks === BigInt(totalChunks);
+        recordEngineFailure('FINALIZE', 'STATUS_RECONCILIATION', transferId, finalizeError, lease, {
+          finalizeElapsedMs: Date.now() - finalizeStartedAt, reconciliation: reconciliationError ? 'FAILED' : status?.state ?? 'UNKNOWN',
+          reconciliationError: reconciliationError ? summarizeEngineFailure(reconciliationError) : null,
+          safeToRetry: false, finalized,
+        });
+        if (!finalized) throw new AppError('Engine finalization is indeterminate; retry status or finalize', 503, 'ENGINE_OUTCOME_INDETERMINATE', false);
       }
-      status = await lease.status(transferId);
+      try { status = await lease.status(transferId); }
+      catch (error) { recordEngineFailure('FINALIZE', 'FINALIZE_CONFIRMATION', transferId, error, lease, { safeToRetry: true }); throw error; }
       if (status.state !== 'FINALIZED' || !metadataMatches(status, metadata.sizeBytes, totalChunks) || status.acceptedChunks !== BigInt(totalChunks))
         throw new AppError('The engine did not confirm a complete finalized transfer', 503, 'ENGINE_OUTCOME_INDETERMINATE', false);
       await this.repository.markEngineReady({ ...pending, sizeBytes: metadata.sizeBytes, sha256: metadata.sha256 });
