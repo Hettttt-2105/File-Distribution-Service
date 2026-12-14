@@ -60,17 +60,18 @@ describe('resumable engine upload service', () => {
     const sha256 = createHash('sha256').update(bytes).digest('hex');
     await service.initiateResumable({ transferId, fileId, managementToken: token, originalName: 'hello.txt',
       mimeType: 'text/plain', declaredSize: bytes.length, sha256 }, lease);
-    expect((await service.getResumableStatus(transferId, fileId, token, lease)).status.acceptedChunks).toBe(0n);
+    expect((await service.getResumableStatus(transferId, fileId, token, (id) => lease.status(id))).status.acceptedChunks).toBe(0n);
     const digest = createHash('sha256').update(bytes).digest('hex');
     expect(await service.uploadResumableChunk(transferId, fileId, token, 0, digest, Readable.from([bytes]), lease))
       .toEqual({ acceptedChunks: 1, totalChunks: 1 });
     // The identical request is the browser's safe retry when its ACK was lost.
     expect(await service.uploadResumableChunk(transferId, fileId, token, 0, digest, Readable.from([bytes]), lease))
       .toEqual({ acceptedChunks: 1, totalChunks: 1 });
-    await expect(service.getResumableStatus(transferId, fileId, randomBytes(32).toString('base64url'), lease)).rejects.toMatchObject({ code: 'UPLOAD_NOT_FOUND' });
+    await expect(service.getResumableStatus(transferId, fileId, randomBytes(32).toString('base64url'), (id) => lease.status(id)))
+      .rejects.toMatchObject({ code: 'UPLOAD_NOT_FOUND' });
     await service.finalizeResumable(transferId, fileId, token, lease);
     expect(repository.row?.managementTokenHash).toBe(hashOpaqueToken(token));
-    expect((await service.getResumableStatus(transferId, fileId, token, lease)).status.state).toBe('PUBLISHING');
+    expect((await service.getResumableStatus(transferId, fileId, token, (id) => lease.status(id))).status.state).toBe('PUBLISHING');
   });
 
   it('rejects missing prefixes and malformed per-chunk digests before engine writes', async () => {
@@ -84,7 +85,7 @@ describe('resumable engine upload service', () => {
       .rejects.toMatchObject({ code: 'CHUNK_OUT_OF_ORDER' });
     await expect(service.uploadResumableChunk(transferId, fileId, token, 0, 'invalid', Readable.from([bytes]), lease))
       .rejects.toMatchObject({ code: 'INVALID_CHUNK_METADATA' });
-    expect((await service.getResumableStatus(transferId, fileId, token, lease)).status.acceptedChunks).toBe(0n);
+    expect((await service.getResumableStatus(transferId, fileId, token, (id) => lease.status(id))).status.acceptedChunks).toBe(0n);
   });
 
   it('rejects conflicting duplicate bytes even when the retry digest is valid for the changed body', async () => {
@@ -96,7 +97,7 @@ describe('resumable engine upload service', () => {
     await service.uploadResumableChunk(transferId, fileId, token, 0, createHash('sha256').update(original).digest('hex'), Readable.from([original]), lease);
     await expect(service.uploadResumableChunk(transferId, fileId, token, 0, createHash('sha256').update(changed).digest('hex'),
       Readable.from([changed]), lease)).rejects.toThrow('conflicting duplicate');
-    expect((await service.getResumableStatus(transferId, fileId, token, lease)).status.acceptedChunks).toBe(1n);
+    expect((await service.getResumableStatus(transferId, fileId, token, (id) => lease.status(id))).status.acceptedChunks).toBe(1n);
   });
 
   it('rejects overlapping operations on one transfer and confirms cancellation of active staging', async () => {

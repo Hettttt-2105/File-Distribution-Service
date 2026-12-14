@@ -59,31 +59,40 @@ export function createResumableUploadControllers(deps: ResumableUploadDependenci
   });
 
   const status = enabled(async (req, res) => {
-    const active = lease(deps.supervisor);
-    try {
-      const token = capability(req);
-      const result = await deps.service.getResumableStatus(req.params.transferId!, req.params.fileId!, token, active);
-      if (result.status.state === 'PUBLISHING' && result.metadata.transferStatus === 'ENGINE_READY') {
+    const token = capability(req);
+    const readStatus = async (transferId: string) => {
+      try { return await deps.supervisor.getTransferStatus(transferId); }
+      catch (error) {
+        if (error instanceof EngineClientError && error.code === 'REQUEST_IN_PROGRESS')
+          throw new AppError('Transfer status is busy; retry shortly', 503, 'ENGINE_STATUS_BUSY', true);
+        throw error;
+      }
+    };
+    const result = await deps.service.getResumableStatus(req.params.transferId!, req.params.fileId!, token,
+      readStatus);
+    if (result.status.state === 'PUBLISHING' && result.metadata.transferStatus === 'ENGINE_READY') {
+      const active = lease(deps.supervisor);
+      try {
         const published = await deps.publication.publish(result.metadata.transferId, result.metadata.fileId, active);
         sendSuccess(res, { transferId: published.transferId, fileId: published.fileId, originalName: published.originalName,
           mimeType: published.mimeType, sizeBytes: published.sizeBytes, sha256: published.sha256,
           createdAt: published.createdAt, expiresAt: published.expiresAt, state: 'READY', published: true,
           managementToken: token }, 'File uploaded and ready');
-        return;
-      }
-      if (result.status.state === 'NOT_FOUND') throw new AppError('Upload is not available', 404, 'UPLOAD_NOT_FOUND');
-      if (result.status.state === 'READY') {
-        sendSuccess(res, { transferId: result.metadata.transferId, fileId: result.metadata.fileId,
-          originalName: result.metadata.originalName, mimeType: result.metadata.mimeType, sizeBytes: result.metadata.sizeBytes,
-          sha256: result.metadata.sha256, createdAt: result.metadata.createdAt, expiresAt: result.metadata.expiresAt,
-          state: 'READY', published: true, managementToken: token }, 'File uploaded and ready');
-        return;
-      }
+      } finally { active.release(); }
+      return;
+    }
+    if (result.status.state === 'NOT_FOUND') throw new AppError('Upload is not available', 404, 'UPLOAD_NOT_FOUND');
+    if (result.status.state === 'READY') {
       sendSuccess(res, { transferId: result.metadata.transferId, fileId: result.metadata.fileId,
         originalName: result.metadata.originalName, mimeType: result.metadata.mimeType, sizeBytes: result.metadata.sizeBytes,
-        sha256: result.metadata.sha256, state: result.status.state, acceptedChunks: Number(result.status.acceptedChunks),
-        totalChunks: Number(result.status.totalChunks), chunkSize: result.status.chunkSize }, 'Upload status');
-    } finally { active.release(); }
+        sha256: result.metadata.sha256, createdAt: result.metadata.createdAt, expiresAt: result.metadata.expiresAt,
+        state: 'READY', published: true, managementToken: token }, 'File uploaded and ready');
+      return;
+    }
+    sendSuccess(res, { transferId: result.metadata.transferId, fileId: result.metadata.fileId,
+      originalName: result.metadata.originalName, mimeType: result.metadata.mimeType, sizeBytes: result.metadata.sizeBytes,
+      sha256: result.metadata.sha256, state: result.status.state, acceptedChunks: Number(result.status.acceptedChunks),
+      totalChunks: Number(result.status.totalChunks), chunkSize: result.status.chunkSize }, 'Upload status');
   });
 
   const chunk = enabled(async (req, res) => {
@@ -121,7 +130,8 @@ export function createResumableUploadControllers(deps: ResumableUploadDependenci
     const active = lease(deps.supervisor);
     try {
       const token = capability(req);
-      const status = await deps.service.getResumableStatus(req.params.transferId!, req.params.fileId!, token, active);
+      const status = await deps.service.getResumableStatus(req.params.transferId!, req.params.fileId!, token,
+        (transferId) => active.status(transferId));
       if (status.status.state === 'READY') {
         sendSuccess(res, { transferId: status.metadata.transferId, fileId: status.metadata.fileId,
           originalName: status.metadata.originalName, mimeType: status.metadata.mimeType, sizeBytes: status.metadata.sizeBytes,

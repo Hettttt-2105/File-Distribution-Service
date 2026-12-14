@@ -70,13 +70,14 @@ export class EngineUploadService {
     return { transferId: pending.transferId, fileId: pending.fileId, totalChunks, chunkSize: ENGINE_CHUNK_BYTES };
   }
 
-  async getResumableStatus(transferId: string, fileId: string, capability: string, lease: EngineUploadLease) {
+  async getResumableStatus(transferId: string, fileId: string, capability: string,
+    readEngineStatus: (transferId: string) => Promise<EngineTransferStatus>) {
     const metadata = await this.getAuthorizedResumable(transferId, fileId, capability);
     const totalChunks = Math.ceil(metadata.sizeBytes / ENGINE_CHUNK_BYTES);
     if (metadata.transferStatus === 'READY') return { metadata, status: { state: 'READY', acceptedChunks: BigInt(totalChunks), totalChunks: BigInt(totalChunks), chunkSize: ENGINE_CHUNK_BYTES } };
     if (metadata.transferStatus === 'ENGINE_READY' || metadata.transferStatus === 'EXPORTING')
       return { metadata, status: { state: 'PUBLISHING', acceptedChunks: BigInt(totalChunks), totalChunks: BigInt(totalChunks), chunkSize: ENGINE_CHUNK_BYTES } };
-    const status = await lease.status(transferId);
+    const status = await readEngineStatus(transferId);
     if (status.state === 'FINALIZED' && ['UPLOADING', 'VERIFYING'].includes(metadata.transferStatus)) {
       if (metadata.transferStatus === 'UPLOADING') await this.repository.markVerifying(transferId, fileId, metadata.sizeBytes);
       await this.repository.markEngineReady({ transferId, fileId, originalName: metadata.originalName, storageKey: metadata.storageKey,

@@ -169,5 +169,72 @@ describe('real C++ engine-backed upload', () => {
       expect((await fs.readFile(path.join(base, 'app', 'final', row.file.storageKey))).equals(bytes)).toBe(true);
     };
     await Promise.all([uploadOne('first independent transfer'), uploadOne('second independent transfer')]);
+
+    const transferId = randomUUID(); const fileId = randomUUID();
+    const managementToken = randomBytes(32).toString('base64url');
+    const auth = { Authorization: `Bearer ${managementToken}` };
+    const pending = Buffer.from('status while upload capacity is occupied');
+    await request(app).post('/api/transfers/upload/engine/resumable').send({ transferId, fileId, managementToken,
+      originalName: 'status-capacity.txt', mimeType: 'text/plain', sizeBytes: pending.length,
+      sha256: createHash('sha256').update(pending).digest('hex') }).expect(201);
+    const occupiedSlots = [supervisor.acquireUploadLease(), supervisor.acquireUploadLease()];
+    try {
+      const status = await request(app).get(`/api/transfers/upload/engine/${transferId}/${fileId}/status`).set(auth).expect(200);
+      expect(status.body.data).toMatchObject({ state: 'CREATED', acceptedChunks: 0, totalChunks: 1 });
+    } finally { for (const slot of occupiedSlots) slot.release(); }
+    await request(app).delete(`/api/transfers/upload/engine/${transferId}/${fileId}`).set(auth).expect(200);
+  }, 45_000);
+
+  integration('recovers acknowledged resumable chunks after an engine process restart', async () => {
+    if (!hasExecutable) throw new Error(`RELAY_ENGINE_EXECUTABLE does not exist: ${executable}`);
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'relay-engine-restart-resume-'));
+    roots.push(base);
+    const engineRoot = path.join(base, 'engine');
+    const appStorage = new LocalStorageAdapter(path.join(base, 'app'));
+    const repository = new IntegrationRepository();
+    const uploadService = new EngineUploadService(repository, 1_000_000);
+    const createTestApp = (supervisor: EngineSupervisor) => createApp({ transfers: {
+      service: new TransferService(repository, appStorage, { maxUploadBytes: 1_000_000 }), maxUploadBytes: 1_000_000,
+      engineUpload: { enabled: true, supervisor, service: uploadService,
+        publication: new EnginePublicationService(repository, appStorage) },
+    } });
+
+    const firstSupervisor = new EngineSupervisor({ enabled: true, executable, storageRoot: engineRoot, maxConcurrentUploads: 2 });
+    supervisors.push(firstSupervisor);
+    expect(await firstSupervisor.start()).toBe(true);
+    const firstApp = createTestApp(firstSupervisor);
+    const bytes = Buffer.alloc(512 * 1024 + 91);
+    for (let offset = 0; offset < bytes.length; offset++) bytes[offset] = (offset * 29 + 7) & 0xff;
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    const transferId = randomUUID(); const fileId = randomUUID();
+    const managementToken = randomBytes(32).toString('base64url');
+    const auth = { Authorization: `Bearer ${managementToken}` };
+    await request(firstApp).post('/api/transfers/upload/engine/resumable').send({ transferId, fileId, managementToken,
+      originalName: 'restart-resume.bin', mimeType: 'application/octet-stream', sizeBytes: bytes.length, sha256 }).expect(201);
+    const firstChunk = bytes.subarray(0, 512 * 1024);
+    await request(firstApp).put(`/api/transfers/upload/engine/${transferId}/${fileId}/chunks/0`).set(auth)
+      .set('X-Chunk-SHA256', createHash('sha256').update(firstChunk).digest('hex'))
+      .set('Content-Type', 'application/octet-stream').set('Content-Length', String(firstChunk.length)).send(firstChunk).expect(200);
+
+    await stopSupervisor(firstSupervisor);
+    expect(firstSupervisor.status).toBe('down');
+
+    const restarted = new EngineSupervisor({ enabled: true, executable, storageRoot: engineRoot, maxConcurrentUploads: 2 });
+    supervisors.push(restarted);
+    expect(await restarted.start()).toBe(true);
+    const restartedApp = createTestApp(restarted);
+    const recovered = await request(restartedApp).get(`/api/transfers/upload/engine/${transferId}/${fileId}/status`)
+      .set(auth).expect(200);
+    expect(recovered.body.data).toMatchObject({ state: 'RECEIVING', acceptedChunks: 1, totalChunks: 2 });
+
+    const lastChunk = bytes.subarray(512 * 1024);
+    await request(restartedApp).put(`/api/transfers/upload/engine/${transferId}/${fileId}/chunks/1`).set(auth)
+      .set('X-Chunk-SHA256', createHash('sha256').update(lastChunk).digest('hex'))
+      .set('Content-Type', 'application/octet-stream').set('Content-Length', String(lastChunk.length)).send(lastChunk).expect(200);
+    const completed = await request(restartedApp).post(`/api/transfers/upload/engine/${transferId}/${fileId}/finalize`)
+      .set(auth).expect(201);
+    expect(completed.body.data).toMatchObject({ state: 'READY', published: true, sizeBytes: bytes.length, sha256 });
+    const record = repository.rows.get(transferId)!;
+    await expect(fs.readFile(path.join(base, 'app', 'final', record.file.storageKey))).resolves.toEqual(bytes);
   }, 45_000);
 });
