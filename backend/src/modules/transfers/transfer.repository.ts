@@ -8,6 +8,15 @@ export interface PendingTransferInput {
   readonly storageKey: string;
   readonly mimeType: string;
   readonly managementTokenHash: string;
+  readonly sizeBytes?: number;
+  readonly sha256?: string;
+}
+
+export interface ResumableUploadMetadata {
+  readonly transferId: string; readonly fileId: string; readonly originalName: string;
+  readonly storageKey: string; readonly mimeType: string; readonly sizeBytes: number; readonly sha256: string;
+  readonly transferStatus: string; readonly fileStatus: string; readonly expiresAt: string | null;
+  readonly createdAt: string;
 }
 
 export interface CompletedTransferInput extends PendingTransferInput {
@@ -43,6 +52,7 @@ async function inTransaction<T>(client: PoolClient, work: () => Promise<T>): Pro
 
 export interface TransferRepository {
   createPending(input: PendingTransferInput): Promise<void>;
+  getResumableUpload(transferId: string, fileId: string, managementTokenHash: string): Promise<ResumableUploadMetadata | null>;
   touchActive(transferId: string): Promise<void>;
   markVerifying(transferId: string, fileId: string, sizeBytes: number): Promise<void>;
   markCompleted(input: CompletedTransferInput): Promise<CompletedTransfer>;
@@ -63,19 +73,37 @@ export class PostgresTransferRepository implements TransferRepository {
       await inTransaction(client, async () => {
         await client.query(
           `INSERT INTO transfers (id, status, total_size_bytes, file_count, manage_token_hash)
-           VALUES ($1, 'UPLOADING', 0, 1, $2)`,
-          [input.transferId, input.managementTokenHash]
+           VALUES ($1, 'UPLOADING', $3, 1, $2)`,
+          [input.transferId, input.managementTokenHash, input.sizeBytes ?? 0]
         );
         await client.query(
           `INSERT INTO transfer_files
-             (id, transfer_id, original_name, storage_key, mime_type, size_bytes, status)
-           VALUES ($1, $2, $3, $4, $5, 0, 'PENDING')`,
-          [input.fileId, input.transferId, input.originalName, input.storageKey, input.mimeType]
+             (id, transfer_id, original_name, storage_key, mime_type, size_bytes, sha256, status)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, 'PENDING')`,
+          [input.fileId, input.transferId, input.originalName, input.storageKey, input.mimeType, input.sizeBytes ?? 0, input.sha256 ?? null]
         );
       });
     } finally {
       client.release();
     }
+  }
+
+  async getResumableUpload(transferId: string, fileId: string, managementTokenHash: string): Promise<ResumableUploadMetadata | null> {
+    const result = await this.database.query<{ transfer_id: string; file_id: string; original_name: string; storage_key: string; mime_type: string; size_bytes: string; sha256: string | null; transfer_status: string; file_status: string; expires_at: Date | null; created_at: Date }>(
+      `SELECT t.id AS transfer_id, f.id AS file_id, f.original_name, f.storage_key, f.mime_type,
+         f.size_bytes::text AS size_bytes, f.sha256, t.status AS transfer_status, f.status AS file_status, t.expires_at, f.created_at
+       FROM transfers t JOIN transfer_files f ON f.transfer_id = t.id
+       WHERE t.id = $1 AND f.id = $2 AND t.manage_token_hash = $3
+         AND t.status IN ('UPLOADING', 'VERIFYING', 'ENGINE_READY', 'EXPORTING', 'READY')
+         AND f.status IN ('PENDING', 'VERIFYING', 'ENGINE_READY', 'EXPORTING', 'COMPLETED')`,
+      [transferId, fileId, managementTokenHash]);
+    if (result.rowCount !== 1) return null;
+    const row = result.rows[0]!;
+    const sizeBytes = Number(row.size_bytes);
+    if (!Number.isSafeInteger(sizeBytes) || sizeBytes <= 0 || !row.sha256) return null;
+    return { transferId: row.transfer_id, fileId: row.file_id, originalName: row.original_name, storageKey: row.storage_key,
+      mimeType: row.mime_type, sizeBytes, sha256: row.sha256, transferStatus: row.transfer_status,
+      fileStatus: row.file_status, expiresAt: row.expires_at?.toISOString() ?? null, createdAt: row.created_at.toISOString() };
   }
 
   async touchActive(transferId: string): Promise<void> {

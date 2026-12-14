@@ -59,6 +59,12 @@ common::EngineError TcpServer::start() {
     if (config_.authenticated_service_mode && !secret_) {
         return {common::ErrorCode::InvalidConfiguration, "authenticated service mode requires a startup secret"};
     }
+    try {
+        client_workers_.reserve(config_.worker_threads);
+        active_clients_.reserve(config_.worker_threads);
+    } catch (const std::bad_alloc&) {
+        return {common::ErrorCode::ResourceExhausted, "unable to allocate bounded client worker slots"};
+    }
     const auto lock_error = storage_.acquire_exclusive_root_lock();
     if (!lock_error.ok()) return lock_error;
     const auto recovery_error = transfers_.recover();
@@ -91,6 +97,12 @@ common::EngineError TcpServer::run() {
     common::EngineError result;
     auto next_cleanup = std::chrono::steady_clock::now();
     while (!stop_requested_.load()) {
+        for (auto it = client_workers_.begin(); it != client_workers_.end();) {
+            if (it->finished->load()) {
+                if (it->thread.joinable()) it->thread.join();
+                it = client_workers_.erase(it);
+            } else ++it;
+        }
         TcpSocket client;
         const auto accept_error = listener_.accept(client, std::chrono::milliseconds{100});
         if (accept_error.code == common::ErrorCode::Timeout) {
@@ -111,26 +123,44 @@ common::EngineError TcpServer::run() {
             break;
         }
 
-        {
-            std::lock_guard lock{active_client_mutex_};
-            active_client_ = &client;
-        }
-        auto client_error = common::EngineError{};
-        if (config_.authenticated_service_mode) {
-            client_error = authenticate_client(client);
-            if (!client_error.ok() && !stop_requested_.load()) std::this_thread::sleep_for(std::chrono::milliseconds{100});
-        }
-        if (client_error.ok()) client_error = serve_client(client);
-        {
-            std::lock_guard lock{active_client_mutex_};
-            active_client_ = nullptr;
-        }
-        if (!client_error.ok() && client_error.code != common::ErrorCode::Disconnected &&
-            client_error.code != common::ErrorCode::Timeout) {
-            // A malformed or disconnected client must not terminate the listener.
+        if (client_workers_.size() >= config_.worker_threads) {
             client.close();
+            continue;
+        }
+        std::shared_ptr<TcpSocket> connection;
+        std::shared_ptr<std::atomic<bool>> finished;
+        try {
+            connection = std::make_shared<TcpSocket>(std::move(client));
+            finished = std::make_shared<std::atomic<bool>>(false);
+            {
+                std::lock_guard lock{active_client_mutex_};
+                active_clients_.push_back(connection);
+            }
+            client_workers_.push_back({std::thread([this, connection, finished] {
+                auto client_error = common::EngineError{};
+                if (config_.authenticated_service_mode) client_error = authenticate_client(*connection);
+                if (client_error.ok()) client_error = serve_client(*connection);
+                if (!client_error.ok() && client_error.code != common::ErrorCode::Disconnected &&
+                    client_error.code != common::ErrorCode::Timeout) connection->close();
+                else connection->close();
+                {
+                    std::lock_guard lock{active_client_mutex_};
+                    std::erase(active_clients_, connection);
+                }
+                finished->store(true);
+            }), finished});
+        } catch (...) {
+            if (connection) connection->shutdown(); else client.close();
+            std::lock_guard lock{active_client_mutex_};
+            if (connection) std::erase(active_clients_, connection);
+            result = {common::ErrorCode::ResourceExhausted, "unable to start bounded client worker"};
+            break;
         }
     }
+
+    stop();
+    for (auto& worker : client_workers_) if (worker.thread.joinable()) worker.thread.join();
+    client_workers_.clear();
 
     running_.store(false);
     return result;
@@ -151,6 +181,7 @@ common::EngineError TcpServer::authenticate_client(TcpSocket& client) {
     std::copy(init.payload.begin(), init.payload.end(), client_nonce.begin());
     const auto client_key = authentication_nonce_fingerprint(client_nonce);
     if (client_key.empty()) return {common::ErrorCode::TransportError, "nonce fingerprint calculation failed"};
+    std::unique_lock nonce_lock{nonce_mutex_};
     if (used_client_nonces_.contains(client_key) || used_client_nonces_.size() >= 65536) {
         return {common::ErrorCode::ProtocolError, "authentication nonce was replayed or replay cache is full"};
     }
@@ -165,6 +196,7 @@ common::EngineError TcpServer::authenticate_client(TcpSocket& client) {
         return {common::ErrorCode::ProtocolError, "authentication nonce replay cache is full"};
     }
     used_server_nonces_.insert(server_key);
+    nonce_lock.unlock();
     AuthenticationProof server_proof{};
     error = authentication_proof(*secret_, "relay/engine-auth/server/v2", client_nonce, server_nonce, server_proof);
     if (!error.ok()) return error;
@@ -456,9 +488,7 @@ common::EngineError TcpServer::serve_client(TcpSocket& client) {
 void TcpServer::stop() noexcept {
     stop_requested_.store(true);
     std::lock_guard lock{active_client_mutex_};
-    if (active_client_ != nullptr) {
-        active_client_->shutdown();
-    }
+    for (const auto& client : active_clients_) if (client) client->shutdown();
 }
 
 std::uint16_t TcpServer::bound_port() const noexcept {

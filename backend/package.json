@@ -12,6 +12,7 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
+    "benchmark:engine": "tsx scripts/engine-concurrency-benchmark.ts",
     "test:watch": "vitest",
     "start": "node dist/server.js",
     "db:migrate": "tsx src/db/migrate.ts up",

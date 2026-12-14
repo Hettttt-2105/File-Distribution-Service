@@ -35,6 +35,10 @@ describe('authenticated C++ engine process lifecycle', () => {
     supervisors.push(duplicate);
     expect(await duplicate.start()).toBe(false);
     expect(duplicate.status).toBe('down');
+    // A failed start schedules supervised retries. Stop this intentional contender so it cannot
+    // race the later restart for ownership of the shared storage root.
+    await duplicate.stop();
+    expect(duplicate.status).toBe('down');
 
     const independent = new EngineSupervisor({ enabled: true, executable: candidate, storageRoot: separateRoot });
     supervisors.push(independent);

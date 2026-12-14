@@ -38,4 +38,12 @@ describe('backend environment validation', () => {
     expect(() => parseEnvironment({ NODE_ENV: 'test', DATABASE_URL: 'postgresql://user:pass@localhost/relay', ENGINE_UPLOADS_ENABLED: 'true' }))
       .toThrow(/ENGINE_UPLOADS_ENABLED/);
   });
+
+  it('bounds concurrent engine upload admission to one through three independent transfers', () => {
+    expect(parseEnvironment({ NODE_ENV: 'test', DATABASE_URL: 'postgresql://user:pass@localhost/relay' }).engineMaxConcurrentUploads).toBe(2);
+    expect(parseEnvironment({ NODE_ENV: 'test', DATABASE_URL: 'postgresql://user:pass@localhost/relay',
+      ENGINE_MAX_CONCURRENT_UPLOADS: '3' }).engineMaxConcurrentUploads).toBe(3);
+    expect(() => parseEnvironment({ NODE_ENV: 'test', DATABASE_URL: 'postgresql://user:pass@localhost/relay',
+      ENGINE_MAX_CONCURRENT_UPLOADS: '4' })).toThrow(/ENGINE_MAX_CONCURRENT_UPLOADS/);
+  });
 });

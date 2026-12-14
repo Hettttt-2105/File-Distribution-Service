@@ -20,6 +20,7 @@ async function startServer(): Promise<void> {
     enabled: env.relayEngineEnabled,
     executable: env.relayEngineExecutable,
     storageRoot: env.relayEngineStorageRoot,
+    maxConcurrentUploads: env.engineMaxConcurrentUploads,
   });
   if (env.relayEngineEnabled) {
     const engineReady = await engineSupervisor.start();

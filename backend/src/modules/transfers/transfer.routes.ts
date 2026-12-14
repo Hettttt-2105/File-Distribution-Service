@@ -11,6 +11,7 @@ import { EngineUploadService } from './engine-upload.service';
 import type { EnginePublicationService } from './engine-publication.service';
 import { AppError } from '../../utils/app-error';
 import type { RequestHandler } from 'express';
+import { createResumableUploadControllers } from './engine-resumable.controller';
 
 export interface TransferRouteDependencies {
   readonly service: TransferService;
@@ -38,5 +39,13 @@ export function createTransferRouter(dependencies = defaultDependencies()): Rout
   router.post('/upload/engine', dependencies.engineUpload ? createEngineUploadController({
     ...dependencies.engineUpload, maxUploadBytes: dependencies.maxUploadBytes, uploadTimeoutMs: dependencies.uploadTimeoutMs,
   }) : unavailable);
+  if (dependencies.engineUpload) {
+    const resumable = createResumableUploadControllers({ ...dependencies.engineUpload, maxUploadBytes: dependencies.maxUploadBytes });
+    router.post('/upload/engine/resumable', resumable.initiate);
+    router.get('/upload/engine/:transferId/:fileId/status', resumable.status);
+    router.put('/upload/engine/:transferId/:fileId/chunks/:index', resumable.chunk);
+    router.post('/upload/engine/:transferId/:fileId/finalize', resumable.finalize);
+    router.delete('/upload/engine/:transferId/:fileId', resumable.cancel);
+  }
   return router;
 }

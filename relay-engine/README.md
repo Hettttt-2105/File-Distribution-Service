@@ -2,14 +2,14 @@
 
 Phase 4.2 provides a local framed TCP transport. Phase 4.3 adds an application-level chunk protocol and bounded transfer state. Phase 4.4 creates staging files, writes validated chunks at positioned offsets, checks per-chunk SHA-256, and verifies the whole-file SHA-256 during finalization. Phase 4.4.1 adds stored-range verification for duplicate retries, abort/expiry cleanup, and a unified invalid-request limit. Phase 4.5 adds durable transfer checkpoints and startup recovery. This remains a local engine foundation rather than a production-ready service.
 
-There is no download, chunk scheduling, PostgreSQL or transfer-API integration, or encryption. Phase 4.6B adds mutually authenticated service mode and exclusive storage-root ownership, but does not connect transfer operations to Node.js. The original `Part1`, `Part2_Case1`, `Part2_Case2`, and `Part2_Case2_Enhanced` projects are separate and unchanged.
+The engine does not access PostgreSQL or provide public download APIs; Node owns product APIs, metadata, publication, and shares. The authenticated Node-to-engine transfer path now supports bounded independent uploads and browser resume. The engine still does not parallelize chunks within one transfer, and the original `Part1`, `Part2_Case1`, `Part2_Case2`, and `Part2_Case2_Enhanced` projects are separate and unchanged.
 
 ## Architecture
 
 - `SocketRuntime` owns Winsock startup/cleanup on Windows and is a no-op RAII lifetime on Linux.
 - `TcpSocket` is a move-only RAII TCP stream. Native `SOCKET` and POSIX descriptor types stay in `src/transport/tcp_socket.cpp`.
 - `TcpListener` binds only IPv4 loopback addresses (`127.0.0.0/8`). The default is `127.0.0.1`; public/non-loopback binds are rejected.
-- `TcpServer` handles one client at a time. It uses finite readiness waits, connection and whole-frame I/O deadlines, and no detached threads. Authenticated service mode requires protocol-v2 mutual authentication before PING, SHUTDOWN, or transfer operations. Legacy `--server` protocol v1 is only a local demonstration.
+- `TcpServer` accepts at most `worker_threads` authenticated client connections (default 4, hard maximum 64). It creates no more than that many connection threads, closes excess connections, and shuts down active sockets and joins workers on stop. `--worker-threads` therefore also controls the connection cap. Authenticated service mode requires protocol-v2 mutual authentication before PING, SHUTDOWN, or transfer operations. Legacy `--server` protocol v1 is only a local demonstration.
 - `TcpClient` connects, sends `PING`, checks `PONG` and the request ID, or sends a local `SHUTDOWN` request. When constructed with a process secret, it performs both authentication proofs first.
 - Application message serialization lives in `transfer/protocol.*`; `TransferSessionStore` validates transfer geometry, coordinates storage, persists accepted chunk metadata, and dispatches acknowledgements only after durable state updates.
 - `LocalStorage` owns staging file handles. POSIX uses directory-relative opens with `O_NOFOLLOW`, `pwrite`, `pread`, `fsync`, and `unlinkat`; Windows uses reparse-point checks and positioned operations serialized around handles. On Windows the storage root, staging directory, and transfer directories receive a protected DACL granting access to the engine process account and SYSTEM. Use a dedicated storage directory; this replaces its DACL. The remaining parent-path race is not eliminated for a hostile process running as the same account or an administrator. Staging paths use validated UUIDs under `<storage-root>/staging/<transfer-id>/<file-id>.part`.
@@ -76,11 +76,11 @@ Existing transport opcodes `0x01`–`0x04` remain unchanged. Transfer opcodes oc
 
 The status lookup is read-only and uses the session state restored from the durable checkpoint or updated after durable writes. It therefore reports process-recoverable state after engine restart; it does not make a stronger OS-crash or power-loss guarantee than the checkpoint subsystem. The accepted-chunk count reflects checkpointed receipts; `FINALIZED` reports all chunks as accepted after whole-file verification, and `FAILED` reports zero because failed-session receipts are discarded. `CREATED` and `RECEIVING` can accept more chunks; `READY_TO_FINALIZE` is complete for chunk ingestion but can still transition through finalization. `FINALIZED` and `FAILED` are terminal transfer states; a failed session can remain visible while durable cleanup retries, then be removed. The activity timestamp is the persisted session timestamp in Unix milliseconds. The current session/checkpoint model has no stable safe failure-reason classification, so the response omits one. A status lookup does not trigger cleanup or change inactivity state.
 
-The Node `EngineProtocolClient` reuses the protocol-v2 mutual-authentication handshake and keeps one authenticated connection on the supervisor-owned child. It validates request UUIDs, response framing/opcode/request ID, fixed payload length, state values, geometry, counters and timestamp ranges. It permits one in-flight operation on the synchronous engine connection; concurrent requests receive `REQUEST_IN_PROGRESS` instead of being queued. Request I/O has a two-second deadline. Any failed or malformed request destroys that connection. `EngineSupervisor` owns the child lifecycle, exposes `getTransferStatus(transferId)`, rejects status calls while down/restarting, and prevents a response from being reported as successful if shutdown or process replacement overlaps the request. It does not retry a status request against another process.
+The Node `EngineProtocolClient` reuses the protocol-v2 mutual-authentication handshake. `EngineSupervisor` keeps one control connection and a fixed pool of upload connections (two by default; configurable from one to three), each with at most one in-flight operation. It rejects excess upload admission immediately; status queries use the control connection. It validates response framing, IDs, payloads, transfer geometry and counters. Failed or malformed connections fail the current request and restart the owned child so checkpoint recovery can restore state. Connection I/O has bounded deadlines.
 
-Node-side error classes include engine unavailable, authentication failed during startup, request timeout, closed connection, protocol error, engine-reported failure, and request in progress. A missing transfer is represented by the typed `NOT_FOUND` status result rather than an engine error. No public HTTP status endpoint or upload orchestration is added by this protocol phase.
+Node-side error classes include engine unavailable, authentication failed during startup, request timeout, closed connection, protocol error, engine-reported failure, and request in progress. A missing transfer is represented by the typed `NOT_FOUND` status result rather than an engine error. The backend exposes capability-protected resumable upload APIs; the engine protocol and private storage paths are not exposed to browsers.
 
-Transfer and file IDs must be canonical 36-character UUID text. SHA-256 fields must be 64 hexadecimal characters; chunk payload digests are computed and checked before writing and again against stored bytes for duplicate retries. The optional whole-file digest is computed and compared at finalization when supplied. Empty files are not supported; file size and chunk count must be positive. Chunk count must equal `ceil(file_size / chunk_size)`. Chunk indices are zero-based, and offset is `index * chunk_size`; only the last chunk may be shorter.
+Transfer and file IDs must be canonical 36-character UUID text. SHA-256 fields must be 64 hexadecimal characters; chunk payload digests are computed and checked before writing and again against stored bytes for duplicate retries. The optional whole-file digest is computed and compared at finalization when supplied. The engine protocol requires positive file size and chunk count. The browser handles zero-byte files through the existing Node-only compatibility upload path. Chunk count must equal `ceil(file_size / chunk_size)`. Chunk indices are zero-based, and offset is `index * chunk_size`; only the last chunk may be shorter.
 
 ### State and retry behavior
 
@@ -126,13 +126,13 @@ CHUNK_DATA(last)-> CHUNK_ACK(accepted), session becomes READY_TO_FINALIZE
 FINALIZE_TRANSFER -> FINALIZE_TRANSFER_ACK(finalized)
 ```
 
-The protocol is exercised over loopback TCP and writes validated chunks into staging files. Chunk SHA-256 is verified before writes, on duplicate reads, and during recovery; the whole-file digest is calculated at finalization and compared when supplied. Bounded parallel chunk workers and Node.js transfer-operation integration remain future work.
+The protocol is exercised over loopback TCP and writes validated chunks into staging files. Chunk SHA-256 is verified before writes, on duplicate reads, and during recovery; the whole-file digest is calculated at finalization and compared when supplied. Chunks within one transfer are uploaded sequentially. Independent transfers may use separate authenticated connections, subject to the C++ connection cap, Node admission cap, engine session limits, and storage quotas.
 
 ## Build on Windows with MSYS2 UCRT64
 
 Use the installed UCRT64 toolchain from an MSYS2 UCRT64 shell, or invoke its tools by full path. No package installation is performed by this project. Required tools are GCC 16+, CMake, Ninja, and OpenSSL Crypto development files (OpenSSL 1.1.1 or newer).
 
-Phase 4.5 has not been build-verified in the current Windows environment. GCC 16.2.0 starts, but its `cc1plus.exe` frontend fails during compilation startup (the driver exits with status 1 and emits no compiler diagnostics; earlier attempts reported Windows status `0xc0000135`). Do not treat existing build-directory artifacts as validation of current sources. Linux verification is pending.
+The Phase 4.6G Windows Debug and Release configurations have been built with MSYS2 UCRT64 GCC 16.2.0. See `docs/PHASE_4_6G_IMPLEMENTATION.md` for exact verification results. Linux verification is pending.
 
 From the repository root in PowerShell:
 
@@ -178,11 +178,11 @@ Host, port, and timeouts are configurable. Host must remain in IPv4 loopback (`1
 & .\relay-engine\build\relay-engine.exe --client --host 127.0.0.1 --port 5056 --connection-timeout-ms 3000
 ```
 
-Other supported configuration arguments are `--worker-threads`, `--max-frame-bytes`, and `--max-payload-bytes`. `worker-threads` is retained configuration for the future engine; the current synchronous server does not create a worker pool.
+Other supported configuration arguments are `--worker-threads`, `--max-frame-bytes`, and `--max-payload-bytes`. In authenticated service mode, `worker-threads` caps simultaneous client connections and corresponding connection workers (maximum 64); excess connections are closed. Node configures this to allow one control connection plus its admitted upload connections.
 
 Lifecycle settings can be changed with `--session-inactivity-timeout-ms N` and `--max-staged-files N`. Invalid application requests (including invalid PING and unsupported request opcodes) are counted uniformly; the server closes the connection at `--max-invalid-requests N` (default 8), and a valid request resets that count.
 
-The default staging root is `relay-data` relative to the current working directory. Set it explicitly with `--storage-root C:\RelayData`. Generated staging files are ignored by Git. This phase leaves finalized files in the staging tree; it does not publish or clean them up.
+The default staging root is `relay-data` relative to the current working directory. Set it explicitly with `--storage-root C:\RelayData`. Generated staging files are ignored by Git. The engine does not publish files itself: Node exports finalized content to separate application storage, then requests engine release. Until release is confirmed, finalized artifacts remain in engine staging.
 
 ## Tests
 
@@ -194,11 +194,18 @@ CTest registers unit tests for framing, application serialization, Big Endian fi
 
 ## Current limitations
 
-- Synchronous, one-client-at-a-time server; no worker pool, queue, or overload control.
+- Session/store operations are protected by a store-wide mutex, including storage and checkpoint work. TCP and Node admission limits bound concurrency, but the store lock can serialize transfer work and limit throughput.
 - Loopback TCP only; no TLS or remote listener. The legacy protocol-v1 demonstration remains unauthenticated; backend supervision must use protocol-v2 `--service` mode.
 - Mutual HMAC authentication is not encryption and does not protect against same-user process inspection, administrator/root access, or a transparent relay causing denial of service.
 - Timeout is applied to each complete frame read/write, not as an overall multi-frame session deadline.
-- Recovery fails closed for malformed checkpoints, missing active staging files, unexpected staging files, and configured quota overflow. Finalized files remain in the staging tree and are not published or automatically removed.
+- Recovery fails closed for malformed checkpoints, missing active staging files, unexpected staging files, and configured quota overflow. Publication is a Node responsibility; unreleased finalized files remain in engine staging and count against its quotas.
 - Windows ACL hardening protects storage from other user identities but does not close the path race against same-account processes or administrators; place the dedicated root beneath a private parent directory. The code does not use undocumented NT handle-relative APIs.
-- No bounded parallel worker pool or Node upload-operation integration; Phase 4.6C status lookup is the only transfer operation exposed to Node.
+- Browser chunks are sequential within each transfer. The browser must reselect the file after reload; IndexedDB stores only metadata and the scoped capability, never file bytes.
+- Zero-byte browser uploads use the existing Node-only compatibility route because the engine protocol requires positive size and chunk count.
 - Linux implementation is kept portable in source but has not been verified by a Linux build in this milestone.
+
+## Bounded concurrency and resumable browser uploads (Phase 4.6G)
+
+The backend exposes capability-protected initiate, status, chunk, finalize, and cancel operations under `/api/transfers/upload/engine`. `ENGINE_MAX_CONCURRENT_UPLOADS` defaults to two and is limited to three. Admission is immediate with a retryable overload response; there is no waiting queue. Each admitted upload holds one dedicated authenticated engine connection slot, while the control connection remains available for status. Each chunk is at most 512 KiB and requires a valid `Content-Length`. Same-transfer overlapping chunk operations are rejected.
+
+The browser hashes files incrementally, persists minimal resume metadata in IndexedDB, and uploads chunks sequentially. After refresh, timeout, or an ambiguous ACK, it queries engine status; the browser's saved offset is not authoritative. A selected file is checked against saved size and whole-file SHA-256 before resume. The capability is sent in the Authorization header, never a URL. Cancellation aborts the active browser request and requests engine abort; the browser reports cancellation only after cleanup is confirmed. Finalized and published transfers cannot be canceled through this endpoint. See `docs/PHASE_4_6G_IMPLEMENTATION.md` for the implementation inventory, limits, test results, benchmark observations, and known limits.

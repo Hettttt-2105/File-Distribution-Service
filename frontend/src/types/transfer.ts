@@ -10,6 +10,18 @@ export interface TransferUploadResult {
   readonly managementToken: string;
 }
 
+export interface ResumableUploadRecord {
+  readonly transferId: string; readonly fileId: string; readonly managementToken: string;
+  readonly originalName: string; readonly sizeBytes: number; readonly lastModified: number; readonly sha256: string;
+  readonly createdAt: string;
+}
+
+export interface ResumableUploadStatus {
+  readonly transferId: string; readonly fileId: string; readonly originalName: string; readonly mimeType: string;
+  readonly sizeBytes: number; readonly sha256: string; readonly state: string;
+  readonly acceptedChunks: number; readonly totalChunks: number; readonly chunkSize: number;
+}
+
 export type ShareLinkStatus = 'active' | 'expired' | 'revoked';
 
 export interface ShareLinkRecord {

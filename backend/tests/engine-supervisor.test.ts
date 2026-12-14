@@ -146,9 +146,13 @@ describe('engine process supervisor', () => {
     expect(await supervisor.start()).toBe(true);
     expect(supervisor.status).toBe('up');
     const uploadLease = supervisor.acquireUploadLease();
+    const secondUploadLease = supervisor.acquireUploadLease();
     expect(() => supervisor.acquireUploadLease()).toThrow();
     await expect(supervisor.getTransferStatus('123e4567-e89b-12d3-a456-426614174000'))
-      .rejects.toMatchObject({ code: 'REQUEST_IN_PROGRESS' });
+      .resolves.toMatchObject({ state: 'NOT_FOUND' });
+    secondUploadLease.release();
+    const releasedSlot = supervisor.acquireUploadLease();
+    releasedSlot.release();
     uploadLease.release();
     await expect(supervisor.getTransferStatus('123e4567-e89b-12d3-a456-426614174000')).resolves.toEqual({
       transferId: '123e4567-e89b-12d3-a456-426614174000', state: 'NOT_FOUND',

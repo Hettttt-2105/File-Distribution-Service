@@ -22,6 +22,7 @@
 #include <fstream>
 #include <limits>
 #include <mutex>
+#include <memory>
 #include <span>
 #include <string>
 #include <thread>
@@ -1000,6 +1001,18 @@ void test_authenticated_service() {
     check(status_error.ok() && missing_status.state == 0 &&
               missing_status.transfer_id == "123e4567-e89b-12d3-a456-426614174099",
           "authenticated TCP status request returns a correlated NOT_FOUND response");
+    std::vector<std::unique_ptr<relay::transport::TcpClient>> held_connections;
+    for (int index = 0; index < 3; ++index) {
+        auto held = std::make_unique<relay::transport::TcpClient>(client_config, secret);
+        const auto connected = held->connect();
+        check(connected.ok(), "engine admits authenticated clients within its configured connection bound");
+        held_connections.push_back(std::move(held));
+    }
+    relay::transport::TcpClient excess_connection{client_config, secret};
+    const auto excess_error = excess_connection.connect();
+    check(!excess_error.ok(), "engine rejects authenticated clients above the bounded worker connection limit");
+    excess_connection.disconnect();
+    for (auto& held : held_connections) held->disconnect();
     check(authenticated.ping(100).ok(), "engine remains usable after an authenticated status request");
     const auto shutdown_error = authenticated.request_shutdown();
     check(shutdown_error.ok(), "authenticated SHUTDOWN is accepted");

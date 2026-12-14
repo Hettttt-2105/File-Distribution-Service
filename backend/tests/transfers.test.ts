@@ -29,7 +29,14 @@ class MemoryTransferRepository implements TransferRepository {
 
   async createPending(input: PendingTransferInput): Promise<void> {
     if (this.failCreate) throw new Error('database insert failed');
-    this.rows.set(input.transferId, { file: input, status: 'UPLOADING', sizeBytes: 0 });
+    this.rows.set(input.transferId, { file: input, status: 'UPLOADING', sizeBytes: input.sizeBytes ?? 0, sha256: input.sha256 });
+  }
+
+  async getResumableUpload(transferId: string, fileId: string, tokenHash: string) {
+    const row = this.rows.get(transferId);
+    if (!row || row.file.fileId !== fileId || row.file.managementTokenHash !== tokenHash || row.status !== 'UPLOADING' || !row.sha256 || row.sizeBytes <= 0) return null;
+    return { transferId, fileId, originalName: row.file.originalName, storageKey: row.file.storageKey,
+      mimeType: row.file.mimeType, sizeBytes: row.sizeBytes, sha256: row.sha256 };
   }
 
   async touchActive(transferId: string): Promise<void> {

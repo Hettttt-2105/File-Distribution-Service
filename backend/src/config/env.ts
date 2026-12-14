@@ -15,6 +15,7 @@ const envSchema = z.object({
   CLEANUP_INTERVAL_MS: z.coerce.number().int().min(1_000).max(86_400_000).default(300_000),
   RELAY_ENGINE_ENABLED: z.enum(['true', 'false']).default('false').transform((value) => value === 'true'),
   ENGINE_UPLOADS_ENABLED: z.enum(['true', 'false']).default('false').transform((value) => value === 'true'),
+  ENGINE_MAX_CONCURRENT_UPLOADS: z.coerce.number().int().min(1).max(3).default(2),
   RELAY_ENGINE_EXECUTABLE: z.string().trim().min(1).optional(),
   RELAY_ENGINE_STORAGE_ROOT: z.string().trim().min(1).optional(),
   FRONTEND_BASE_URL: z.string().url().refine((value) => {
@@ -56,6 +57,7 @@ export interface EnvConfig {
   readonly frontendBaseUrl: string;
   readonly relayEngineEnabled: boolean;
   readonly engineUploadsEnabled: boolean;
+  readonly engineMaxConcurrentUploads: number;
   readonly relayEngineExecutable?: string;
   readonly relayEngineStorageRoot?: string;
 }
@@ -93,6 +95,7 @@ export function parseEnvironment(raw: NodeJS.ProcessEnv): EnvConfig {
     frontendBaseUrl: parsed.data.FRONTEND_BASE_URL.replace(/\/$/, ''),
     relayEngineEnabled: parsed.data.RELAY_ENGINE_ENABLED,
     engineUploadsEnabled: parsed.data.ENGINE_UPLOADS_ENABLED,
+    engineMaxConcurrentUploads: parsed.data.ENGINE_MAX_CONCURRENT_UPLOADS,
     relayEngineExecutable: parsed.data.RELAY_ENGINE_EXECUTABLE,
     relayEngineStorageRoot: parsed.data.RELAY_ENGINE_STORAGE_ROOT,
   });

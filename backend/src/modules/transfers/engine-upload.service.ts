@@ -34,8 +34,159 @@ function metadataMatches(status: EngineTransferStatus, size: number, chunks: num
 }
 
 export class EngineUploadService {
+  private readonly activeTransferOperations = new Set<string>();
   constructor(private readonly repository: TransferRepository, private readonly maxUploadBytes: number,
     private readonly inactivityTimeoutMs = 120_000) {}
+
+  async initiateResumable(input: EngineUploadMetadata & { transferId: string; fileId: string; managementToken: string },
+    lease: EngineUploadLease): Promise<{ transferId: string; fileId: string; totalChunks: number; chunkSize: number }> {
+    const totalChunks = Math.ceil(input.declaredSize / ENGINE_CHUNK_BYTES);
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(input.transferId) ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(input.fileId) ||
+        !/^[A-Za-z0-9_-]{43}$/.test(input.managementToken) || input.declaredSize <= 0 ||
+        input.declaredSize > this.maxUploadBytes || totalChunks > ENGINE_MAX_CHUNKS || !/^[a-f0-9]{64}$/i.test(input.sha256))
+      throw new AppError('The resumable upload metadata is invalid or exceeds configured limits', 400, 'INVALID_UPLOAD_METADATA');
+    const pending: PendingTransferInput = { transferId: input.transferId.toLowerCase(), fileId: input.fileId.toLowerCase(),
+      originalName: input.originalName, storageKey: randomUUID(), mimeType: input.mimeType,
+      managementTokenHash: hashOpaqueToken(input.managementToken), sizeBytes: input.declaredSize, sha256: input.sha256.toLowerCase() };
+    let existing: Awaited<ReturnType<TransferRepository['getResumableUpload']>> | null = null;
+    try { await this.repository.createPending(pending); }
+    catch {
+      existing = await this.repository.getResumableUpload(pending.transferId, pending.fileId, pending.managementTokenHash);
+      if (!existing || existing.sizeBytes !== input.declaredSize || existing.sha256.toLowerCase() !== input.sha256.toLowerCase() ||
+          existing.originalName !== input.originalName || existing.mimeType !== input.mimeType)
+        throw new AppError('The transfer ID is already in use or cannot be resumed', 409, 'UPLOAD_IDEMPOTENCY_CONFLICT');
+    }
+    if (existing && existing.transferStatus !== 'UPLOADING')
+      return { transferId: pending.transferId, fileId: pending.fileId, totalChunks, chunkSize: ENGINE_CHUNK_BYTES };
+    const begin = { transferId: pending.transferId, fileId: pending.fileId, fileSize: BigInt(input.declaredSize),
+      chunkSize: ENGINE_CHUNK_BYTES, totalChunks: BigInt(totalChunks), sha256: input.sha256.toLowerCase() };
+    try { await lease.begin(begin); }
+    catch (error) {
+      const status = await lease.status(pending.transferId).catch(() => undefined);
+      if (!status || status.state === 'NOT_FOUND' || !metadataMatches(status, input.declaredSize, totalChunks))
+        throw new AppError('The engine could not confirm resumable transfer creation; retry with the same transfer credentials', 503, 'ENGINE_OUTCOME_INDETERMINATE', false);
+    }
+    return { transferId: pending.transferId, fileId: pending.fileId, totalChunks, chunkSize: ENGINE_CHUNK_BYTES };
+  }
+
+  async getResumableStatus(transferId: string, fileId: string, capability: string, lease: EngineUploadLease) {
+    const metadata = await this.getAuthorizedResumable(transferId, fileId, capability);
+    const totalChunks = Math.ceil(metadata.sizeBytes / ENGINE_CHUNK_BYTES);
+    if (metadata.transferStatus === 'READY') return { metadata, status: { state: 'READY', acceptedChunks: BigInt(totalChunks), totalChunks: BigInt(totalChunks), chunkSize: ENGINE_CHUNK_BYTES } };
+    if (metadata.transferStatus === 'ENGINE_READY' || metadata.transferStatus === 'EXPORTING')
+      return { metadata, status: { state: 'PUBLISHING', acceptedChunks: BigInt(totalChunks), totalChunks: BigInt(totalChunks), chunkSize: ENGINE_CHUNK_BYTES } };
+    const status = await lease.status(transferId);
+    if (status.state === 'FINALIZED' && ['UPLOADING', 'VERIFYING'].includes(metadata.transferStatus)) {
+      if (metadata.transferStatus === 'UPLOADING') await this.repository.markVerifying(transferId, fileId, metadata.sizeBytes);
+      await this.repository.markEngineReady({ transferId, fileId, originalName: metadata.originalName, storageKey: metadata.storageKey,
+        mimeType: metadata.mimeType, sizeBytes: metadata.sizeBytes, sha256: metadata.sha256,
+        managementTokenHash: hashOpaqueToken(capability) });
+      return { metadata: { ...metadata, transferStatus: 'ENGINE_READY' }, status: {
+        state: 'PUBLISHING', acceptedChunks: BigInt(totalChunks), totalChunks: BigInt(totalChunks), chunkSize: ENGINE_CHUNK_BYTES } };
+    }
+    if (status.state === 'NOT_FOUND' || !metadataMatches(status, metadata.sizeBytes, totalChunks))
+      throw new AppError('The transfer engine cannot confirm this upload', 503, 'ENGINE_OUTCOME_INDETERMINATE', false);
+    return { metadata, status };
+  }
+
+  async uploadResumableChunk(transferId: string, fileId: string, capability: string, index: number,
+    digest: string, stream: Readable, lease: EngineUploadLease, onActivity?: () => void): Promise<{ acceptedChunks: number; totalChunks: number }> {
+    if (!Number.isSafeInteger(index) || index < 0 || !/^[a-f0-9]{64}$/i.test(digest))
+      throw new AppError('Chunk index or SHA-256 is invalid', 400, 'INVALID_CHUNK_METADATA');
+    if (this.activeTransferOperations.has(transferId)) throw new AppError('Another upload operation is active for this transfer', 409, 'TRANSFER_OPERATION_BUSY');
+    this.activeTransferOperations.add(transferId);
+    try {
+      const metadata = await this.getAuthorizedResumable(transferId, fileId, capability);
+      if (metadata.transferStatus !== 'UPLOADING')
+        throw new AppError('The upload is no longer accepting finalization requests', 409, 'UPLOAD_NOT_ACTIVE');
+      const totalChunks = Math.ceil(metadata.sizeBytes / ENGINE_CHUNK_BYTES);
+      if (index >= totalChunks) throw new AppError('Chunk index is outside the declared transfer', 416, 'CHUNK_OUT_OF_RANGE');
+      const expectedLength = Math.min(ENGINE_CHUNK_BYTES, metadata.sizeBytes - index * ENGINE_CHUNK_BYTES);
+      const chunks: Buffer[] = []; let length = 0;
+      for await (const part of stream) {
+        onActivity?.();
+        const bytes = Buffer.isBuffer(part) ? part : Buffer.from(part as Uint8Array);
+        length += bytes.length;
+        if (length > expectedLength) throw new AppError('Chunk body exceeds its expected size', 413, 'CHUNK_TOO_LARGE');
+        chunks.push(bytes);
+      }
+      if (length !== expectedLength) throw new AppError('Chunk body is incomplete', 400, 'CHUNK_SIZE_MISMATCH');
+      const bytes = Buffer.concat(chunks, length);
+      const actualDigest = createHash('sha256').update(bytes).digest('hex');
+      if (actualDigest.toLowerCase() !== digest.toLowerCase()) throw new AppError('Chunk SHA-256 does not match its body', 422, 'CHUNK_DIGEST_MISMATCH');
+      const status = await lease.status(transferId);
+      if (status.state === 'NOT_FOUND' || !metadataMatches(status, metadata.sizeBytes, totalChunks) || !['CREATED', 'RECEIVING', 'READY_TO_FINALIZE'].includes(status.state))
+        throw new AppError('The engine upload is not active', 409, 'UPLOAD_NOT_ACTIVE');
+      if (BigInt(index) > status.acceptedChunks) throw new AppError('Chunks must be uploaded in order', 409, 'CHUNK_OUT_OF_ORDER');
+      const offset = BigInt(index * ENGINE_CHUNK_BYTES);
+      const receipt = await lease.chunk({ transferId, fileId, index: BigInt(index), offset, bytes, sha256: actualDigest });
+      if (receipt.index !== BigInt(index) || receipt.transferId.toLowerCase() !== transferId.toLowerCase() || receipt.fileId.toLowerCase() !== fileId.toLowerCase())
+        throw new AppError('The engine returned an invalid chunk receipt', 502, 'ENGINE_PROTOCOL_ERROR', false);
+      const after = await lease.status(transferId);
+      if (after.state === 'NOT_FOUND' || !metadataMatches(after, metadata.sizeBytes, totalChunks) || after.acceptedChunks < BigInt(index + 1))
+        throw new AppError('The engine did not durably acknowledge this chunk', 503, 'ENGINE_OUTCOME_INDETERMINATE', false);
+      return { acceptedChunks: Number(after.acceptedChunks), totalChunks };
+    } finally { this.activeTransferOperations.delete(transferId); }
+  }
+
+  async finalizeResumable(transferId: string, fileId: string, capability: string, lease: EngineUploadLease): Promise<EngineUploadResult> {
+    if (this.activeTransferOperations.has(transferId)) throw new AppError('Another upload operation is active for this transfer', 409, 'TRANSFER_OPERATION_BUSY');
+    this.activeTransferOperations.add(transferId);
+    try {
+      const metadata = await this.getAuthorizedResumable(transferId, fileId, capability);
+      if (!['UPLOADING', 'VERIFYING'].includes(metadata.transferStatus))
+        throw new AppError('The upload is no longer active', 409, 'UPLOAD_NOT_ACTIVE');
+      const totalChunks = Math.ceil(metadata.sizeBytes / ENGINE_CHUNK_BYTES);
+      let status = await lease.status(transferId);
+      if (status.state === 'NOT_FOUND' || !metadataMatches(status, metadata.sizeBytes, totalChunks) || status.acceptedChunks !== BigInt(totalChunks))
+        throw new AppError('The engine has not durably acknowledged every chunk', 409, 'UPLOAD_INCOMPLETE');
+      const pending: PendingTransferInput = { transferId, fileId, originalName: metadata.originalName,
+        storageKey: metadata.storageKey, mimeType: metadata.mimeType, managementTokenHash: hashOpaqueToken(capability) };
+      if (metadata.transferStatus === 'UPLOADING') await this.repository.markVerifying(transferId, fileId, metadata.sizeBytes);
+      try { await lease.finalize(transferId, fileId); }
+      catch {
+        status = await lease.status(transferId);
+        if (status.state !== 'FINALIZED') throw new AppError('Engine finalization is indeterminate; retry status or finalize', 503, 'ENGINE_OUTCOME_INDETERMINATE', false);
+      }
+      status = await lease.status(transferId);
+      if (status.state !== 'FINALIZED' || !metadataMatches(status, metadata.sizeBytes, totalChunks) || status.acceptedChunks !== BigInt(totalChunks))
+        throw new AppError('The engine did not confirm a complete finalized transfer', 503, 'ENGINE_OUTCOME_INDETERMINATE', false);
+      await this.repository.markEngineReady({ ...pending, sizeBytes: metadata.sizeBytes, sha256: metadata.sha256 });
+      return { transferId, fileId, originalName: metadata.originalName, mimeType: metadata.mimeType, sizeBytes: metadata.sizeBytes,
+        sha256: metadata.sha256, state: 'ENGINE_READY', published: false, managementToken: capability };
+    } finally { this.activeTransferOperations.delete(transferId); }
+  }
+
+  async cancelResumable(transferId: string, fileId: string, capability: string, lease: EngineUploadLease): Promise<void> {
+    if (this.activeTransferOperations.has(transferId)) throw new AppError('Another upload operation is active for this transfer', 409, 'TRANSFER_OPERATION_BUSY');
+    this.activeTransferOperations.add(transferId);
+    try {
+      await this.authorizeResumable(transferId, fileId, capability);
+      const status = await lease.status(transferId);
+      if (status.state === 'FINALIZED') throw new AppError('A finalized transfer cannot be canceled as an upload', 409, 'UPLOAD_ALREADY_FINALIZED');
+      if (status.state === 'NOT_FOUND') { await this.repository.markFailed(transferId, fileId, 'UPLOAD_CANCELED'); return; }
+      const removed = await lease.abort(transferId, fileId);
+      if (!removed) throw new AppError('The engine did not confirm upload cancellation', 503, 'ENGINE_OUTCOME_INDETERMINATE', false);
+      await this.repository.markFailed(transferId, fileId, 'UPLOAD_CANCELED');
+    } finally { this.activeTransferOperations.delete(transferId); }
+  }
+
+  private async authorizeResumable(transferId: string, fileId: string, capability: string) {
+    const metadata = await this.getAuthorizedResumable(transferId, fileId, capability);
+    if (metadata.transferStatus !== 'UPLOADING' || metadata.fileStatus !== 'PENDING')
+      throw new AppError('Upload is not active', 409, 'UPLOAD_NOT_ACTIVE');
+    return metadata;
+  }
+
+  private async getAuthorizedResumable(transferId: string, fileId: string, capability: string) {
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+    if (!uuid.test(transferId) || !uuid.test(fileId) || !/^[A-Za-z0-9_-]{43}$/.test(capability))
+      throw new AppError('Upload is not available for resume', 404, 'UPLOAD_NOT_FOUND');
+    const metadata = await this.repository.getResumableUpload(transferId, fileId, hashOpaqueToken(capability));
+    if (!metadata) throw new AppError('Upload is not available for resume', 404, 'UPLOAD_NOT_FOUND');
+    return metadata;
+  }
 
   async upload(stream: Readable, metadata: EngineUploadMetadata, multipart: Promise<MultipartCompletion>, lease: EngineUploadLease): Promise<EngineUploadResult> {
     const transferId = randomUUID();

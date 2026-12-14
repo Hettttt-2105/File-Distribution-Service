@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -26,7 +26,19 @@ async function stopSupervisor(supervisor: EngineSupervisor): Promise<void> {
 
 class IntegrationRepository implements TransferRepository {
   readonly rows = new Map<string, { file: PendingTransferInput; status: string; size: number; sha256?: string }>();
-  async createPending(input: PendingTransferInput): Promise<void> { this.rows.set(input.transferId, { file: input, status: 'UPLOADING', size: 0 }); }
+  async createPending(input: PendingTransferInput): Promise<void> {
+    if (this.rows.has(input.transferId)) throw new Error('duplicate transfer');
+    this.rows.set(input.transferId, { file: input, status: 'UPLOADING', size: input.sizeBytes ?? 0, sha256: input.sha256 });
+  }
+  async getResumableUpload(transferId: string, fileId: string, tokenHash: string) {
+    const row = this.rows.get(transferId);
+    if (!row || row.file.fileId !== fileId || row.file.managementTokenHash !== tokenHash ||
+        !['UPLOADING', 'VERIFYING', 'ENGINE_READY', 'EXPORTING', 'READY'].includes(row.status) || !row.sha256 || row.size <= 0) return null;
+    return { transferId, fileId, originalName: row.file.originalName, storageKey: row.file.storageKey,
+      mimeType: row.file.mimeType, sizeBytes: row.size, sha256: row.sha256, transferStatus: row.status,
+      fileStatus: row.status === 'UPLOADING' ? 'PENDING' : row.status, expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+      createdAt: new Date().toISOString() };
+  }
   async touchActive(): Promise<void> {}
   async markVerifying(id: string, _file: string, size: number): Promise<void> { const row = this.rows.get(id); if (row) { row.status = 'VERIFYING'; row.size = size; } }
   async markCompleted(_input: CompletedTransferInput): Promise<CompletedTransfer> { throw new Error('Node storage completion is not used by engine upload tests'); }
@@ -117,4 +129,45 @@ describe('real C++ engine-backed upload', () => {
     expect(row?.status).toBe('FAILED');
     expect(await supervisor.getTransferStatus(row!.file.transferId)).toEqual({ transferId: row!.file.transferId, state: 'NOT_FOUND' });
   }, 30_000);
+
+  integration('resumes durable chunk prefixes and admits two independent uploads concurrently', async () => {
+    if (!hasExecutable) throw new Error(`RELAY_ENGINE_EXECUTABLE does not exist: ${executable}`);
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'relay-engine-resumable-'));
+    roots.push(base);
+    const supervisor = new EngineSupervisor({ enabled: true, executable, storageRoot: path.join(base, 'engine'), maxConcurrentUploads: 2 });
+    supervisors.push(supervisor);
+    expect(await supervisor.start()).toBe(true);
+    const repository = new IntegrationRepository();
+    const appStorage = new LocalStorageAdapter(path.join(base, 'app'));
+    const app = createApp({ transfers: {
+      service: new TransferService(repository, appStorage, { maxUploadBytes: 1_000_000 }), maxUploadBytes: 1_000_000,
+      engineUpload: { enabled: true, supervisor, service: new EngineUploadService(repository, 1_000_000),
+        publication: new EnginePublicationService(repository, appStorage) },
+    } });
+    const uploadOne = async (text: string) => {
+      const bytes = Buffer.from(text); const transferId = randomUUID(); const fileId = randomUUID();
+      const managementToken = randomBytes(32).toString('base64url');
+      const sha256 = createHash('sha256').update(bytes).digest('hex');
+      await request(app).post('/api/transfers/upload/engine/resumable').send({ transferId, fileId, managementToken,
+        originalName: `${text}.txt`, mimeType: 'text/plain', sizeBytes: bytes.length, sha256 }).expect(201);
+      const auth = { Authorization: `Bearer ${managementToken}` };
+      const before = await request(app).get(`/api/transfers/upload/engine/${transferId}/${fileId}/status`).set(auth).expect(200);
+      expect(before.body.data.acceptedChunks).toBe(0);
+      const chunkHash = createHash('sha256').update(bytes).digest('hex');
+      const sendChunk = () => request(app).put(`/api/transfers/upload/engine/${transferId}/${fileId}/chunks/0`)
+        .set(auth).set('X-Chunk-SHA256', chunkHash).set('Content-Type', 'application/octet-stream')
+        .set('Content-Length', String(bytes.length)).send(bytes);
+      const firstAck = await sendChunk(); expect(firstAck.status, JSON.stringify(firstAck.body)).toBe(200);
+      expect(firstAck.body.data.acceptedChunks).toBe(1);
+      // Repeating a chunk after losing its ACK is an idempotent retry.
+      expect((await sendChunk()).body.data.acceptedChunks).toBe(1);
+      const ready = await request(app).post(`/api/transfers/upload/engine/${transferId}/${fileId}/finalize`).set(auth).expect(201);
+      expect(ready.body.data).toMatchObject({ transferId, fileId, state: 'READY', published: true, sizeBytes: bytes.length, sha256 });
+      const after = await request(app).get(`/api/transfers/upload/engine/${transferId}/${fileId}/status`).set(auth).expect(200);
+      expect(after.body.data.state).toBe('READY');
+      const row = repository.rows.get(transferId)!;
+      expect((await fs.readFile(path.join(base, 'app', 'final', row.file.storageKey))).equals(bytes)).toBe(true);
+    };
+    await Promise.all([uploadOne('first independent transfer'), uploadOne('second independent transfer')]);
+  }, 45_000);
 });

@@ -336,6 +336,11 @@ body {
   height: 0.65rem;
   accent-color: #4f46e5;
 }
+.upload-progress small { display: block; margin-top: .35rem; color: #64748b; font-size: .75rem; }
+.pending-uploads { margin-top: 1rem; padding: .85rem; border: 1px solid #cbd5e1; border-radius: 10px; text-align: left; }
+.pending-uploads h3 { margin: 0 0 .6rem; color: #334155; font-size: .9rem; }
+.pending-upload-row { display: flex; justify-content: space-between; align-items: center; gap: .75rem; padding: .5rem 0; color: #475569; font-size: .8rem; overflow-wrap: anywhere; }
+.pending-upload-row + .pending-upload-row { border-top: 1px solid #e2e8f0; }
 
 .upload-message {
   margin: 1rem 0 0;

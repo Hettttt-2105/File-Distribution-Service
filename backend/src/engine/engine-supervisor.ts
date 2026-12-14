@@ -9,7 +9,7 @@ const RESTART_BASE_MS = 250;
 const RESTART_MAX_MS = 10_000;
 
 export type EngineReadiness = 'disabled' | 'starting' | 'up' | 'down';
-export interface EngineSupervisorConfig { readonly enabled: boolean; readonly executable?: string; readonly storageRoot?: string; }
+export interface EngineSupervisorConfig { readonly enabled: boolean; readonly executable?: string; readonly storageRoot?: string; readonly maxConcurrentUploads?: number; }
 export interface EngineSupervisorDeadlines {
   readonly startupMs: number;
   readonly shutdownMs: number;
@@ -35,12 +35,13 @@ export class EngineSupervisor {
   private readiness: EngineReadiness;
   private child: ChildProcess | undefined;
   private connection: AuthenticatedEngineConnection | undefined;
+  private uploadConnections: AuthenticatedEngineConnection[] = [];
   private restartTimer: NodeJS.Timeout | undefined;
   private stopRequested = false;
   private restartAttempt = 0;
   private launchPromise: Promise<boolean> | undefined;
   private statusQuery: Promise<EngineTransferStatus> | undefined;
-  private uploadLease = false;
+  private readonly uploadSlots = new Set<number>();
   private readonly readinessWaiters = new Set<() => void>();
   private readonly protocol = new EngineProtocolClient();
 
@@ -83,12 +84,13 @@ export class EngineSupervisor {
     if (this.restartTimer) clearTimeout(this.restartTimer);
     this.restartTimer = undefined;
     this.setReadiness(this.config.enabled ? 'down' : 'disabled');
+    this.uploadSlots.clear();
     if (this.launchPromise) await withTimeout(this.launchPromise, this.deadlines.startupMs + this.deadlines.terminateGraceMs);
     if (this.statusQuery) {
       try { await withTimeout(this.statusQuery, 2_500); } catch { /* request failure must not block child shutdown */ }
     }
     const child = this.child;
-    if (!child) return;
+    if (!child) { for (const connection of this.uploadConnections) connection.destroy(); this.uploadConnections = []; return; }
     const exited = waitForExit(child);
     try {
       await this.connection?.shutdown();
@@ -108,7 +110,7 @@ export class EngineSupervisor {
     const connection = this.connection;
     if (this.readiness !== 'up' || !child || child.exitCode !== null || child.signalCode !== null || !connection?.connected)
       throw new EngineClientError('ENGINE_UNAVAILABLE', 'transfer engine is unavailable');
-    if (this.statusQuery || this.uploadLease) throw new EngineClientError('REQUEST_IN_PROGRESS', 'an engine request is already in progress');
+    if (this.statusQuery) throw new EngineClientError('REQUEST_IN_PROGRESS', 'a status request is already in progress');
     const query = connection.getTransferStatus(transferId);
     this.statusQuery = query;
     try {
@@ -123,14 +125,21 @@ export class EngineSupervisor {
   }
 
   acquireUploadLease(): EngineUploadLease {
-    if (this.uploadLease || this.statusQuery) throw new EngineClientError('REQUEST_IN_PROGRESS', 'engine upload capacity is full');
-    if (this.readiness !== 'up' || !this.connection?.connected) throw new EngineClientError('ENGINE_UNAVAILABLE', 'transfer engine is unavailable');
-    this.uploadLease = true;
+    const capacity = this.config.maxConcurrentUploads ?? 2;
+    let slot = -1;
+    for (let index = 0; index < capacity; index++) if (!this.uploadSlots.has(index)) { slot = index; break; }
+    if (slot < 0) throw new EngineClientError('REQUEST_IN_PROGRESS', 'engine upload capacity is full');
+    if (this.readiness !== 'up' || !this.uploadConnections[slot]?.connected)
+      throw new EngineClientError('ENGINE_UNAVAILABLE', 'transfer engine is unavailable');
+    this.uploadSlots.add(slot);
     let released = false;
     const current = async (): Promise<AuthenticatedEngineConnection> => {
       if (released)
         throw new EngineClientError('ENGINE_UNAVAILABLE', 'transfer engine connection is unavailable');
-      return this.waitForReadyConnection();
+      await this.waitForReadyConnection();
+      const currentConnection = this.uploadConnections[slot];
+      if (!currentConnection?.connected) throw new EngineClientError('ENGINE_UNAVAILABLE', 'engine upload connection is unavailable');
+      return currentConnection;
     };
     return {
       begin: async (input) => (await current()).beginTransfer(input),
@@ -141,7 +150,7 @@ export class EngineSupervisor {
       export: async (transferId, fileId, onMetadata, onChunk) =>
         (await current()).exportTransfer(transferId, fileId, onMetadata, onChunk),
       releaseFinalized: async (transferId, fileId) => (await current()).releaseFinalized(transferId, fileId),
-      release: () => { if (!released) { released = true; this.uploadLease = false; } },
+      release: () => { if (!released) { released = true; this.uploadSlots.delete(slot); } },
     };
   }
 
@@ -160,6 +169,7 @@ export class EngineSupervisor {
     try {
       child = spawn(path.resolve(this.config.executable), [
         '--service', '--host', '127.0.0.1', '--port', '0', '--storage-root', path.resolve(this.config.storageRoot),
+        '--worker-threads', String((this.config.maxConcurrentUploads ?? 2) + 1),
       ], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, shell: false, env: this.childEnvironment() });
     } catch {
       secret.fill(0);
@@ -184,6 +194,16 @@ export class EngineSupervisor {
         throw new Error('engine stopped during startup');
       }
       this.connection = connection;
+      const capacity = this.config.maxConcurrentUploads ?? 2;
+      if (!Number.isInteger(capacity) || capacity < 1 || capacity > 4) throw new Error('maxConcurrentUploads must be between 1 and 4');
+      const uploadConnections: AuthenticatedEngineConnection[] = [];
+      this.uploadConnections = uploadConnections;
+      for (let index = 0; index < capacity; index++) {
+        const uploadConnection = await withTimeout(this.protocol.connectAndAuthenticate(port, secret), this.deadlines.startupMs);
+        if (!uploadConnection) throw new Error('engine upload connection authentication deadline expired');
+        uploadConnections.push(uploadConnection);
+      }
+      if (uploadConnections.some((uploadConnection) => !uploadConnection.connected)) throw new Error('engine upload connection closed during startup');
       this.setReadiness('up');
       this.restartAttempt = 0;
       connection.onDisconnect(() => {
@@ -192,11 +212,20 @@ export class EngineSupervisor {
         this.setReadiness('down');
         this.child?.kill();
       });
+      for (const uploadConnection of uploadConnections) uploadConnection.onDisconnect(() => {
+        if (this.stopRequested || this.connection !== connection) return;
+        this.connection = undefined;
+        this.uploadConnections = [];
+        this.setReadiness('down');
+        this.child?.kill();
+      });
       secret.fill(0);
       return true;
     } catch (error) {
       secret.fill(0);
       this.setReadiness('down');
+      for (const uploadConnection of this.uploadConnections) uploadConnection.destroy();
+      this.uploadConnections = [];
       child.kill();
       await withTimeout(waitForExit(child), 1_000);
       if (this.child === child) this.child = undefined;
@@ -211,6 +240,8 @@ export class EngineSupervisor {
       this.child = undefined;
       this.connection?.destroy();
       this.connection = undefined;
+      for (const uploadConnection of this.uploadConnections) uploadConnection.destroy();
+      this.uploadConnections = [];
       this.setReadiness('down');
       if (!this.stopRequested) this.scheduleRestart();
     });
